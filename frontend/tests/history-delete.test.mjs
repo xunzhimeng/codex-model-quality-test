@@ -33,6 +33,8 @@ const App = load(compileScript(descriptor, { id: 'history-delete-test' }).conten
   './queue': queue,
   './models': models,
   './result': result,
+  './directory': load(readFileSync(new URL('../src/directory.ts', import.meta.url), 'utf8')),
+  './AccountIdentity.vue': {}, './AccountPicker.vue': {}, './QualityView.vue': {},
   './MonitorPanel.vue': {},
   './ProbeDetails.vue': {},
 }).default

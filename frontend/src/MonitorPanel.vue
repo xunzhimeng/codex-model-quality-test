@@ -3,6 +3,9 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { request, type Account, type Key, type TestRecord } from './api'
 import { resultView } from './result'
 import { useModels } from './models'
+import { matchesAccount } from './directory'
+import AccountIdentity from './AccountIdentity.vue'
+import AccountPicker from './AccountPicker.vue'
 interface Settings { scheduled: boolean; auto_disable: boolean; interval_minutes: number; model: string; client_key_id: string | null; account_ids: string[]; daily_max: number; quiet_hours: { start: string; end: string } | null; degradation_policy: 'confirm' | 'immediate'; confirmation_delay_seconds: number; idle_backoff: boolean }
 interface Status { next_due_ms: number; streak: number; last_status: string; last_checked_ms: number | null; action: string; action_detail: string; paused: boolean; total_runs: number; daily_runs: number; confirm_due_ms: number | null; idle_deferred_since_ms?: number | null; idle_backoff_level?: number; last_result?: TestRecord | null }
 interface State { generation: string; settings: Settings; accounts: Record<string, Status>; last_tick_ms: number | null; last_error: string | null; paused: boolean; control_revision: number }
@@ -12,23 +15,53 @@ const props = defineProps<{ accounts: Account[]; keys: Key[] }>()
 const snapshot = ref<Snapshot | null>(null), busy = ref(false), error = ref(''), notice = ref('')
 const dialog = ref<HTMLDialogElement | null>(null), refreshButton = ref<HTMLButtonElement | null>(null), editorOpen = ref(false), editingId = ref<string | null>(null), editGeneration = ref<string | null>(null)
 const deleteDialog = ref<HTMLDialogElement | null>(null), deleteOpen = ref(false), deletingTask = ref<Task | null>(null), deleteError = ref('')
-const settings = ref<Settings | null>(null), taskName = ref(''), filter = ref(''), editorError = ref('')
+const emit = defineEmits<{ detail: [record: TestRecord]; refresh: [] }>()
+const settings = ref<Settings | null>(null), taskName = ref(''), editorError = ref('')
+const search = ref('')
+const statuses = ['全部', '运行中', '已暂停', '未启用'] as const
+const selectedStatus = ref<typeof statuses[number]>('全部')
 let previousFocus: HTMLElement | null = null
 const quietEnabled = computed({ get: () => !!settings.value?.quiet_hours, set: enabled => { if (settings.value) settings.value.quiet_hours = enabled ? { start: '23:00', end: '07:00' } : null } })
 const { models, modelsLoading, modelsError, loadModels } = useModels(() => settings.value?.client_key_id || null, computed({ get: () => settings.value?.model || '', set: value => { if (settings.value) settings.value.model = value } }))
-const candidates = computed(() => props.accounts.filter(a => a.provider === 'openai' && a.authentication_kind === 'oauth' && `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(filter.value.toLowerCase())))
-const missingAccountIds = computed(() => (settings.value?.account_ids || []).filter(id => !props.accounts.some(a => a.id === id)))
+const accountsById = computed(() => new Map(props.accounts.map(account => [account.id, account])))
+const statusCounts = computed(() => {
+  const tasks = snapshot.value?.tasks || []
+  const counts = { 全部: tasks.length, 运行中: 0, 已暂停: 0, 未启用: 0 }
+  for (const task of tasks) counts[taskStatus(task)]++
+  return counts
+})
+const visibleTasks = computed(() => {
+  const query = search.value.trim().toLowerCase()
+  return (snapshot.value?.tasks || []).filter(task => {
+    if (selectedStatus.value !== '全部' && selectedStatus.value !== taskStatus(task)) return false
+    const { model, account_ids } = task.state.settings
+    if (!query || `${task.name} ${model}`.toLowerCase().includes(query)) return true
+    return account_ids.some(id => {
+      const account = accountsById.value.get(id)
+      return account ? matchesAccount(account, query) : id.toLowerCase().includes(query)
+    })
+  })
+})
 const editedTask = computed(() => snapshot.value?.tasks.find(task => task.id === editingId.value))
 const staleEditor = computed(() => editingId.value !== null && (!editedTask.value || editedTask.value.state.generation !== editGeneration.value))
 function copySettings(value: Settings): Settings { return { ...value, idle_backoff: Boolean(value.idle_backoff), account_ids: [...value.account_ids], quiet_hours: value.quiet_hours ? { ...value.quiet_hours } : null } }
 function time(value: number | null | undefined) { return value ? new Date(value).toLocaleString('zh-CN', { hour12: false, timeZone: snapshot.value?.timezone || 'Asia/Shanghai' }) : '—' }
-function name(id: string) { return props.accounts.find(a => a.id === id)?.name || id }
+function accountRows(task: Task) {
+  return task.state.settings.account_ids.map(id => {
+    const status = task.state.accounts[id]
+    return { id, account: accountsById.value.get(id), status, record: status?.last_result, result: accountResult(status), availability: task.availability[id] }
+  })
+}
 function accountResult(status?: Status) { return resultView(status?.last_result || { status: status?.last_status || '' }) }
 function actionLabel(action: string) { return ({ pending: '停用待确认', disabled: '已自动停用', unconfirmed: '停用未确认' } as Record<string, string>)[action] || '—' }
 function taskStatus(task: Task) { return !task.state.settings.scheduled ? '未启用' : task.state.paused ? '已暂停' : '运行中' }
 function failure(e: unknown) {
   const message = (e as Error).message
   return /变化|冲突|代次|版本|conflict|generation|revision/i.test(message) ? `${message}，请刷新状态并重载任务后重试` : message
+}
+function refreshAll() {
+  emit('refresh')
+  return load()
 }
 async function load() {
   if (busy.value) return
@@ -40,7 +73,7 @@ function adopt(task: Task | null) {
   if (!snapshot.value) return
   editingId.value = task?.id || null; editGeneration.value = task?.state.generation || null
   taskName.value = task?.name || ''; settings.value = copySettings(task?.state.settings || snapshot.value.defaults)
-  filter.value = ''; editorError.value = ''
+  editorError.value = ''
 }
 async function openEditor(task: Task | null, event: Event) {
   if (busy.value || !snapshot.value) return
@@ -138,11 +171,11 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="panel">
+  <section class="panel monitor">
     <div class="section-head">
       <strong>定时探针与自动停用 <span v-if="snapshot" class="muted">{{ snapshot.tasks.length }} / 10 个任务</span></strong>
       <div class="inline">
-        <button ref="refreshButton" :disabled="busy" @click="load">刷新状态</button>
+        <button ref="refreshButton" :disabled="busy" @click="refreshAll">刷新状态</button>
         <button :disabled="busy || !snapshot?.tasks.length" @click="control(true)">暂停全部</button>
         <button :disabled="busy || !snapshot?.tasks.length" @click="control(false)">继续全部</button>
         <button class="primary" :disabled="busy || !snapshot || snapshot.tasks.length >= 10" @click="openEditor(null, $event)">创建任务</button>
@@ -153,9 +186,21 @@ onMounted(load)
     <p v-if="!snapshot" class="empty">{{ busy ? '正在加载任务' : '未加载监控状态，请刷新重试' }}</p>
     <p v-else-if="!snapshot.tasks.length" class="empty">暂无监控任务</p>
     <div v-else class="monitor-task-list">
-      <article v-for="task in snapshot.tasks" :key="task.id" class="monitor-task">
+      <div class="inline filters">
+        <div class="segments" role="group" aria-label="按任务状态筛选">
+          <button v-for="status in statuses" :key="status" :class="{ active: selectedStatus === status }"
+            :aria-pressed="selectedStatus === status" @click="selectedStatus = status">{{ status }} {{ statusCounts[status] }}</button>
+        </div>
+        <input v-model="search" type="search" aria-label="搜索任务、模型、账号或分组" placeholder="搜索任务、模型、账号或分组">
+      </div>
+      <p v-if="!visibleTasks.length" class="empty">暂无匹配的任务 <button class="text-button" @click="search = ''; selectedStatus = '全部'">清除筛选</button></p>
+      <article v-for="task in visibleTasks" :key="task.id" class="monitor-task">
         <div class="section-head">
-          <div class="monitor-task-title"><strong>{{ task.name }}</strong><span class="badge">{{ taskStatus(task) }}</span><span class="muted">{{ task.state.settings.model || '未选模型' }} · {{ task.state.settings.interval_minutes }} 分钟{{ task.state.settings.idle_backoff ? `（空闲最高 ${task.state.settings.interval_minutes * 8} 分钟）` : '' }} · {{ task.state.settings.account_ids.length }} 账号 · {{ task.state.settings.auto_disable ? '自动停用' : '仅监测' }} · 累计 {{ task.total_runs }} / 今日 {{ task.daily_runs }} · 日限 {{ task.state.settings.daily_max }}/账号 · 检查 {{ time(task.state.last_tick_ms) }}</span></div>
+          <div class="inline">
+            <strong>{{ task.name }}</strong>
+            <span class="badge" :class="{ healthy: task.state.settings.scheduled && !task.state.paused }">{{ taskStatus(task) }}</span>
+            <span class="badge" :class="{ degraded: task.state.settings.auto_disable }">{{ task.state.settings.auto_disable ? '自动停用' : '仅监测' }}</span>
+          </div>
           <div class="inline">
             <button :disabled="busy" :aria-label="'编辑任务 ' + task.name" @click="openEditor(task, $event)">编辑</button>
             <button class="danger" :disabled="busy" :aria-label="'删除任务 ' + task.name" @click="openDelete(task, $event)">删除</button>
@@ -163,19 +208,45 @@ onMounted(load)
             <button :disabled="busy || !task.state.settings.scheduled" :aria-label="(task.state.paused ? '继续任务 ' : '暂停任务 ') + task.name" @click="control(!task.state.paused, task)">{{ task.state.paused ? '继续' : '暂停' }}</button>
           </div>
         </div>
+        <div class="inline muted task-info">
+          <span>{{ task.state.settings.model || '未选模型' }}</span>
+          <span>每 {{ task.state.settings.interval_minutes }} 分钟{{ task.state.settings.idle_backoff ? `（空闲最高 ${task.state.settings.interval_minutes * 8} 分钟）` : '' }}</span>
+          <span>日限 {{ task.state.settings.daily_max }} 次/账号</span>
+          <span>累计 {{ task.total_runs }} / 今日 {{ task.daily_runs }}</span>
+          <span>检查 {{ time(task.state.last_tick_ms) }}</span>
+        </div>
         <div v-if="task.state.last_error" role="alert" class="alert warning">{{ task.state.last_error }}</div>
         <details open>
           <summary>账号详情（{{ task.state.settings.account_ids.length }}）</summary>
-          <div v-if="task.state.settings.account_ids.length" class="table-wrap monitor-accounts"><table><thead><tr><th>账号</th><th>监控状态</th><th>累计 / 今日次数</th><th>最近测试</th><th>结果</th><th>降级命中</th><th>下次可执行</th><th>账号处置</th><th>操作</th></tr></thead><tbody>
-            <tr v-for="id in task.state.settings.account_ids" :key="id">
-              <td>{{ name(id) }}</td><td>{{ task.availability[id]?.status || '尚未执行' }}</td>
-              <td>{{ task.state.accounts[id]?.total_runs || 0 }} / {{ task.state.accounts[id]?.daily_runs || 0 }}</td>
-              <td>{{ time(task.state.accounts[id]?.last_checked_ms) }}</td><td><span class="monitor-result"><span class="badge" :class="accountResult(task.state.accounts[id]).className">{{ accountResult(task.state.accounts[id]).label }}</span><span v-if="accountResult(task.state.accounts[id]).attempts" class="muted">{{ accountResult(task.state.accounts[id]).attempts }}</span></span></td>
-              <td>{{ task.state.accounts[id]?.streak || 0 }} / {{ task.state.settings.degradation_policy === 'immediate' ? 1 : 2 }}</td>
-              <td>{{ time(task.availability[id]?.next_allowed_ms) }}</td><td>{{ actionLabel(task.state.accounts[id]?.action || '') }}<small>{{ task.state.accounts[id]?.action_detail }}</small></td>
-              <td><button :disabled="busy || !task.state.settings.scheduled" :aria-label="(task.state.accounts[id]?.paused ? '继续监控 ' : '暂停监控 ') + task.name + ' / ' + name(id)" @click="control(!task.state.accounts[id]?.paused, task, id)">{{ task.state.accounts[id]?.paused ? '继续' : '暂停' }}</button></td>
-            </tr>
-          </tbody></table></div>
+          <ul v-if="task.state.settings.account_ids.length" class="monitor-accounts">
+            <li v-for="{ id, account, status, availability, record, result } in accountRows(task)" :key="id">
+              <div class="identity">
+                <AccountIdentity :account="account" :fallback="id" />
+                <small>累计 {{ status?.total_runs || 0 }} / 今日 {{ status?.daily_runs || 0 }}</small>
+              </div>
+              <div>
+                <button v-if="record" class="text-button result-link"
+                  :aria-label="`${account?.name || id} 的测试详情：${result.label}`" @click="emit('detail', record)">
+                  <span class="badge" :class="result.className">{{ result.label }}</span>详情
+                </button>
+                <span v-else class="badge" :class="result.className">{{ result.label }}</span>
+                <small v-if="result.attempts">{{ result.attempts }}</small>
+                <small>最近测试 {{ time(status?.last_checked_ms) }}</small>
+              </div>
+              <div>
+                {{ availability?.status || '尚未执行' }}
+                <small>下次可执行 {{ time(availability?.next_allowed_ms) }}</small>
+              </div>
+              <div>
+                降级命中 {{ status?.streak || 0 }} / {{ task.state.settings.degradation_policy === 'immediate' ? 1 : 2 }}
+                <small>账号处置 {{ actionLabel(status?.action || '') }}</small>
+                <small v-if="status?.action_detail">{{ status.action_detail }}</small>
+              </div>
+              <button class="account-control" :disabled="busy || !task.state.settings.scheduled"
+                :aria-label="(status?.paused ? '继续监控 ' : '暂停监控 ') + task.name + ' / ' + (account?.name || id)"
+                @click="control(!status?.paused, task, id)">{{ status?.paused ? '继续' : '暂停' }}</button>
+            </li>
+          </ul>
           <p v-else class="empty">尚未配置监控账号</p>
         </details>
       </article>
@@ -199,11 +270,11 @@ onMounted(load)
       <div class="runbar"><span></span><div class="inline"><button :disabled="busy" @click="deleteDialog?.close()">取消</button><button class="danger" :disabled="busy" @click="deleteTask">{{ busy ? '删除中' : '确认删除' }}</button></div></div>
     </template>
   </dialog>
-  <dialog ref="dialog" class="dialog monitor-editor" aria-labelledby="monitor-editor-title" @close="editorClosed">
+  <dialog ref="dialog" class="dialog monitor-editor" aria-labelledby="monitor-editor-title" @close="editorClosed" @cancel="busy && $event.preventDefault()">
     <form v-if="editorOpen && settings" @submit.prevent="save">
-      <div class="section-head"><strong id="monitor-editor-title">{{ editingId === null ? '创建监控任务' : '编辑监控任务' }}</strong><button type="button" aria-label="关闭任务编辑" @click="dialog?.close()">关闭</button></div>
+      <div class="section-head"><strong id="monitor-editor-title">{{ editingId === null ? '创建监控任务' : '编辑监控任务' }}</strong><button type="button" aria-label="关闭任务编辑" :disabled="busy" @click="dialog?.close()">关闭</button></div>
       <div v-if="staleEditor" role="alert" class="alert warning">任务设置已变化，未保存内容已保留，请重载任务后再保存</div>
-      <div v-if="editorError" role="alert" class="alert error">{{ editorError }}</div>
+      <div class="editor-body">
       <fieldset :disabled="busy">
         <label>任务名称<input v-model="taskName" required aria-label="任务名称"></label>
         <div class="inline monitor-toggles"><label class="choice"><input v-model="settings.scheduled" type="checkbox" @change="!settings.scheduled && (settings.auto_disable = false)">启用定时探针</label><label class="choice"><input v-model="settings.auto_disable" type="checkbox" :disabled="!settings.scheduled">启用自动停用账号</label><label class="choice"><input v-model="settings.idle_backoff" type="checkbox">空闲时逐级翻倍（最多3次）</label></div>
@@ -216,45 +287,73 @@ onMounted(load)
         <div class="form-grid"><label>降级处理策略<select v-model="settings.degradation_policy" aria-label="降级处理策略"><option value="confirm">延迟复测，仍疑似降级时停用</option><option value="immediate">首次疑似降级立即停用，不复测</option></select></label><label v-if="settings.degradation_policy === 'confirm'">复测等待（秒）<input v-model.number="settings.confirmation_delay_seconds" aria-label="复测等待（秒）" type="number" min="1" max="86400" step="1"><small>到期后由宿主维护回调执行，实际等待可能更长</small></label></div>
         <div class="form-grid"><label>每日每账号最大测试次数<input v-model.number="settings.daily_max" type="number" aria-label="每日每账号最大测试次数" min="1" max="1440" step="1"><small>一次探针任务计1次，确认复测另计1次</small></label><label class="choice"><input v-model="quietEnabled" type="checkbox">启用不测试时段</label><div v-if="settings.quiet_hours" class="inline"><label>不测试开始<input v-model="settings.quiet_hours.start" type="time" aria-label="不测试开始" required></label><label>不测试结束<input v-model="settings.quiet_hours.end" type="time" aria-label="不测试结束" required></label></div></div>
         <p class="muted">北京时间每日零点重置，时段可跨午夜，限制优先于复测，手动探针不计数、不触发自动停用</p>
-        <div class="selection-header"><strong>监控账号 <span class="muted">已选 {{ settings.account_ids.length }} / 50</span></strong><div class="inline"><input v-model="filter" aria-label="筛选监控账号" placeholder="搜索名称、邮箱"><button type="button" @click="settings.account_ids = candidates.filter(a => a.enabled && a.probe_supported).slice(0, 50).map(a => a.id)">选择筛选结果</button><button type="button" @click="settings.account_ids = []">取消选择</button></div></div>
-        <div class="account-list"><label v-for="id in missingAccountIds" :key="id" class="choice"><input v-model="settings.account_ids" type="checkbox" :value="id"><span>{{ id }}<small>已从宿主移除，请取消勾选</small></span></label><label v-for="account in candidates" :key="account.id" class="choice"><input v-model="settings.account_ids" type="checkbox" :value="account.id" :disabled="!settings.account_ids.includes(account.id) && (!account.enabled || !account.probe_supported || settings.account_ids.length >= 50)"><span>{{ account.name }}<small>{{ account.email && account.email !== account.name ? account.email + ' · ' : '' }}{{ account.enabled ? (!account.probe_supported ? 'OpenAI OAuth · 不适用或令牌过期' : account.proxy_configured ? 'OpenAI OAuth · 账号代理已配置' : 'OpenAI OAuth · 服务器直连') : '已停用，将跳过' }}</small></span></label><p v-if="!candidates.length && !missingAccountIds.length" class="empty">暂无匹配的OpenAI OAuth账号</p></div>
+        <AccountPicker v-model="settings.account_ids" :accounts="props.accounts" mode="monitor" />
       </fieldset>
-      <div class="runbar"><button type="button" :disabled="busy" @click="reloadTask">{{ editingId === null ? '重载默认设置' : '重载任务' }}</button><div class="inline"><button type="button" @click="dialog?.close()">取消</button><button class="primary" type="submit" :disabled="busy || modelsLoading || staleEditor">{{ busy ? '处理中' : '保存任务' }}</button></div></div>
+      </div>
+      <div class="runbar">
+        <div v-if="editorError" role="alert" class="alert error">{{ editorError }}</div>
+        <button type="button" :disabled="busy" @click="reloadTask">{{ editingId === null ? '重载默认设置' : '重载任务' }}</button>
+        <div class="inline">
+          <button type="button" :disabled="busy" @click="dialog?.close()">取消</button>
+          <button class="primary" type="submit" :disabled="busy || modelsLoading || staleEditor">{{ busy ? '处理中' : '保存任务' }}</button>
+        </div>
+      </div>
     </form>
   </dialog>
 </template>
 
 <style scoped>
-.danger { color: var(--danger); border-color: var(--danger); }
-.danger:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, var(--surface)); }
-.monitor-delete { color: var(--text); width: min(480px, calc(100% - 24px)); overflow-wrap: anywhere; }
-.monitor-delete::backdrop { background: #0006; }
+.monitor, .dialog { min-width: 0; overflow-wrap: anywhere; border: 0; }
+.section-head, .runbar, .segments { flex-wrap: wrap; }
+.inline, .inline > *, .monitor-accounts li > * { min-width: 0; }
+.danger { color: var(--danger); }
+.danger:hover:not(:disabled) { color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, var(--surface)); }
 .monitor-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 10px; }
 .monitor-summary [role=status] { color: var(--primary); }
-.monitor-task { padding: 12px 0; border-top: 1px solid var(--border); }
-.monitor-task .section-head { margin-bottom: 8px; flex-wrap: wrap; }
-.monitor-task-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; overflow-wrap: anywhere; flex: 1; }
-.monitor-task-title > .muted { line-height: 1.8; }
-.monitor-accounts { margin-top: 8px; }
-.monitor-accounts table { min-width: 1100px; }
-.monitor-accounts th, .monitor-accounts td { padding: 9px 8px; }
-.monitor-accounts td:not(:first-child) { white-space: nowrap; }
-.monitor-result { display: inline-flex; align-items: center; gap: 8px; }
-.monitor-accounts td small { white-space: normal; }
-.monitor-editor { color: var(--text); width: min(960px, calc(100% - 40px)); max-width: 960px; }
-.monitor-editor::backdrop { background: #0006; }
-.monitor-editor .form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.filters { justify-content: space-between; }
+.filters input { flex: 1 1 230px; max-width: 320px; }
+.monitor-task { margin-top: 14px; background: var(--surface-alt); border-radius: 10px; padding: 12px; }
+.monitor-task .section-head { margin-bottom: 6px; }
+.monitor-task button:not(.text-button), .segments button { padding: 5px 9px; font-size: 13px; }
+.task-info { gap: 4px 16px; margin-bottom: 10px; }
+.monitor-accounts { list-style: none; padding: 0; margin: 8px 0 0; font-size: 13px; line-height: 1.5; }
+.monitor-accounts li {
+  display: grid; align-items: center; gap: 8px 14px; padding: 10px;
+  grid-template-columns: minmax(0, 1.2fr) repeat(2, minmax(0, 1fr)) minmax(0, .7fr) auto;
+  background: var(--surface); border-radius: 8px;
+}
+.monitor-accounts li + li { margin-top: 5px; }
+.monitor-accounts .badge { max-width: 100%; white-space: normal; }
+.result-link { display: inline-flex; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0; text-align: left; }
+.result-link:hover { text-decoration: underline; }
+.dialog { color: var(--text); width: calc(100% - 24px); max-height: 90dvh; }
+.dialog::backdrop { background: #0006; }
+.monitor-delete { max-width: 480px; }
+.monitor-editor { max-width: 960px; max-height: min(90dvh, 820px); padding-block: 0; overflow: hidden; }
+.monitor-editor form { display: flex; flex-direction: column; max-height: inherit; }
+.monitor-editor form > .section-head { position: static; padding-top: 12px; margin-bottom: 8px; }
+.editor-body { min-height: 0; overflow: auto; padding: 5px; }
+.monitor-editor :deep(.account-list) { max-height: none; }
+.monitor-editor form > .alert { max-height: 90px; overflow: auto; margin: 4px 0; }
+.monitor-editor .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 12px; margin: 14px 0; }
+.monitor-editor label, .monitor-editor select, .monitor-editor input { min-width: 0; max-width: 100%; }
+.monitor-editor .runbar { flex: none; margin-top: 6px; padding-block: 10px; gap: 8px; }
+.monitor-editor .runbar .error { flex-basis: 100%; max-height: 20dvh; overflow-y: auto; margin: 0; }
 .help p { margin: 0 0 10px; }
 .help p:last-child { margin-bottom: 0; }
-@media (max-width: 900px) {
-  .monitor-task-title { flex-basis: 100%; }
-  .monitor-editor .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 960px) {
+  .monitor-accounts li { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+  .account-control { grid-column: 3; grid-row: 1; }
 }
-@media (max-width: 560px) {
-  .monitor-task .section-head { align-items: flex-start; }
-  .monitor-editor { width: calc(100% - 20px); max-height: 90vh; padding: 12px; }
-  .monitor-editor .form-grid { grid-template-columns: 1fr; }
-  .monitor-editor .selection-header .inline { width: 100%; }
-  .monitor-editor .selection-header input { width: 100%; }
+@media (max-width: 600px) {
+  .monitor-task, .monitor-accounts li { padding: 9px; }
+  .monitor-accounts li { grid-template-columns: minmax(0, 1fr) auto; }
+  .monitor-accounts li > div:not(.identity) { grid-column: 1 / -1; }
+  .account-control { grid-column: 2; }
+  .segments { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .filters input { max-width: 100%; }
+  .monitor-delete { padding: 12px; }
+  .monitor-editor { padding: 0 12px; }
+  .monitor-editor .runbar button { padding-inline: 7px; font-size: 13px; }
 }
 </style>

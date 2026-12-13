@@ -175,6 +175,8 @@ function bindings(file, globals = {}) {
   const component = load(compileScript(descriptor, { id: 'result-bindings-test' }).content, {
     vue: { ...vue, onMounted: () => {} }, './api': { request: async () => { throw new Error('测试不应发起请求') } },
     './result': result, './queue': queue, './models': models, './MonitorPanel.vue': {}, './ProbeDetails.vue': {},
+    './directory': load(readFileSync(new URL('../src/directory.ts', import.meta.url), 'utf8')),
+    './AccountIdentity.vue': {}, './AccountPicker.vue': {}, './QualityView.vue': {},
   }, globals).default
   return component.setup({ accounts: [], keys: [] }, { expose: () => {} })
 }

@@ -94,6 +94,8 @@ class Host:
         self.model_count = 0
         self.account_enabled = True
         self.account_notes = '测试账号'
+        self.account_name = 'OpenAI 账号'
+        self.account_groups = [{'id':'fixture-group','name':'主力组','enabled':True,'color':'teal'}]
         self.disable_count = 0
         self.dispatch_status = 200
         self.http_status = 200
@@ -250,7 +252,7 @@ class Host:
             if uri.path=='/api/admin/accounts':
                 assert params['method']=='GET' and not body
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
-                items=[{'id':'fixture-account','name':'OpenAI 账号','email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':[{'id':'fixture-group'}],'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}] if self.account_exists else []
+                items=[{'id':'fixture-account','name':self.account_name,'email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':self.account_groups,'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}] if self.account_exists else []
                 data={'items':items, 'page':{'totalPages':1}}
             elif uri.path=='/api/admin/account-groups':
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
@@ -1120,6 +1122,27 @@ class Integration(unittest.TestCase):
         record=self.run_request('fixture-name-1','probe')[1]['record'];self.assertEqual(record['account_name'],'账号别称')
         self.host.account_notes=None
         self.assertEqual(self.host.call('GET','catalog')[1]['accounts'][0]['name'],'fixture@example.test')
+    def test_catalog_uses_local_name_and_projects_all_groups_without_credentials(self):
+        self.host.account_name='  北区主账号  '
+        self.host.account_notes='内部备注'
+        self.host.account_groups.append({'id':'archived','name':'归档组','enabled':False,'color':'red'})
+        status, catalog=self.host.call('GET','catalog')
+        self.assertEqual(status,200)
+        account=catalog['accounts'][0]
+        self.assertEqual(account['name'],'北区主账号')
+        self.assertEqual(account['email'],'fixture@example.test')
+        self.assertEqual(account['groups'],[{'id':'fixture-group','name':'主力组','enabled':True},{'id':'archived','name':'归档组','enabled':False}])
+        self.assertNotIn('内部备注',dump(account).decode())
+        self.assertNotIn('127.0.0.1',dump(account).decode())
+        self.assertEqual(self.host.export_count,0)
+        record=self.run_request('fixture-name-2','probe')[1]['record']
+        self.assertEqual(record['account_name'],'北区主账号')
+        self.host.account_groups=[]
+        self.host.account_name='fixture@example.test'
+        refreshed=self.host.call('GET','catalog')[1]['accounts'][0]
+        self.assertEqual(refreshed['groups'],[])
+        self.assertEqual(refreshed['name'],'内部备注')
+        self.assertEqual(self.host.call('GET','history')[1]['records'][0]['account_name'],'北区主账号')
     def test_monitor_state_survives_process_restart(self):
         self.configure_monitor();self.due();self.host.call('plugin.reconcile',stage='maintenance')
         states=self.host.states

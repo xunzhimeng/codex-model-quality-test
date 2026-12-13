@@ -13,7 +13,8 @@
 - 账号正确率只统计已评分的题目，调用失败和未确认结果单独展示
 - 最多100项历史，初始记录及完成结果均按60KiB消息帧预算移出最早非在途记录，保护当前操作与在途凭证，可导出JSON／CSV
 - 明暗主题与窄屏布局，页面全部通过公开宿主管理桥通信
-- 优先显示账号备注／别称，OAuth 其次显示邮箱，API Key 其次显示账号名称，不使用默认「OpenAI 账号」作为主标识
+- 优先显示宿主设置的本地账号名称（别称），默认名称或邮箱占位时依次回退到备注、邮箱、账号 ID。分组来自当前账号目录，已停用分组单独标记，不改变 Key 的授权范围
+- 手动测试和定时监控共用账号选择器，支持搜索别称、邮箱、分组与 ID，按分组或未分组筛选、只看已选。选择筛选结果会追加到已有选择，取消筛选内已选不会移除其他组的选择，监控任务最多选择 50 个账号
 - 分轮探针详情：HTTP 状态、耗时、完成状态、响应大小、门票长度、路由 Cookie 数量及模型回报
 - 后台任务列表，弹窗创建／编辑，各任务独立Key、模型、时段、每日上限、计数和降级策略；同账号可加入多个任务但始终串行
 - 支持首次疑似降级立即停用或可配置秒数的确认复测；全部任务、单任务及任务内账号分别暂停／继续，默认不开启监控或停用
@@ -22,17 +23,9 @@
 
 以下截图使用真实插件进程和内存宿主回调桩生成，全部为测试数据，不代表真实上游或 Linux Docker 安装验收。
 
-![题目测试](docs/screenshots/light.png)
+![降智中心](docs/screenshots/center-v0130.png)
 
-![门票探针](docs/screenshots/probe-v031.png)
-
-[空闲延长配置](docs/screenshots/monitor-idle-edit-v0121.png) · [空闲延长等待](docs/screenshots/monitor-idle-status-v0121.png) · [紧凑监控页](docs/screenshots/monitor-compact-v0111.png) · [监控暗色窄屏](docs/screenshots/monitor-compact-dark-v0111.png)
-
-[清除账号历史](docs/screenshots/history-delete-v0110.png) · [无代理手动探针](docs/screenshots/direct-probe-v0110.png) · [无代理定时监控](docs/screenshots/direct-monitor-v0110.png) · [监控暗色窄屏](docs/screenshots/direct-monitor-dark-v0110.png)
-
-[具体错误状态](docs/screenshots/probe-errors.png) · [分次重试详情](docs/screenshots/probe-retry-details.png) · [监控错误](docs/screenshots/monitor-errors.png) · [查看暗色窄屏截图](docs/screenshots/dark-narrow.png) · [历史容量恢复](docs/screenshots/history-recovery-v041.png)
-
-[失败账号隔离与批次继续](docs/screenshots/batch-rejected-v081.png) · [未确认结果暗色窄屏](docs/screenshots/batch-unconfirmed-dark-v081.png) · [分轮探针详情](docs/screenshots/probe-details-v030.png) · [监控任务列表](docs/screenshots/task-list-v070.png) · [弹窗创建任务](docs/screenshots/task-create-v070.png) · [任务编辑暗色窄屏](docs/screenshots/task-dialog-dark-v070.png) · [任务删除确认](docs/screenshots/task-delete-v071.png) · [删除暗色窄屏](docs/screenshots/task-delete-dark-v071.png)（隔离 iframe 内使用固定宿主页组装器、内存回调及本机认证代理／TLS桩验证）
+[账号选择](docs/screenshots/picker-v0130.png) · [定时监控](docs/screenshots/monitor-v0130.png) · [编辑监控任务](docs/screenshots/editor-v0130.png) · [最近报错](docs/screenshots/errors-v0130.png) · [暗色窄屏](docs/screenshots/monitor-dark-v0130.png)
 
 ## 使用
 
@@ -50,7 +43,11 @@
 
 历史和题库使用 `host.state.*`，不存在本地数据库。协议7沿用独立payload前缀传输状态业务JSON，控制元数据仍有64KiB上限；插件继续沿用60KiB封装业务预算保护历史保留策略，不因序列化跳过params/result而漏算数据。初始记录和完成写回都会检查容量，淘汰最早非在途记录并累计移出数；未结束凭证与当前结果受保护。单项答案／指标本身超出预算时保存明确容量失败终态，不截断后伪装成成功。升级后首次新测试自动控制旧历史容量，无需删除全部历史；旧“结果未确认”不能恢复丢失的结果，也不会自动重发。状态写入使用精确版本，不静默覆盖其他页面保存的题库。原始回答仅保留正式输出，不记录思考过程。请及时导出重要记录，历史容量淘汰不是永久归档。
 
-测试记录页上方可按账号「清除历史」，需确认后删除该账号全部当前保留的题目／探针历史；宿主账号、题库、监控任务、次数和停用审计不变。已从宿主移除的账号仍可按历史选择清除。实际执行中的该账号暂不可清除；无当前执行的旧失败／未确认记录不永久阻塞清除。历史在确认后变化会拒绝陈旧删除，刷新后需重新确认。清除不可撤销，不自动重测，也会移除这些操作ID的历史去重凭证；监控已保存的次数与停用审计保留，最近详情可能因历史已清除而不可用。
+默认打开「降智中心」，按账号和模型展示保留历史中的最近一次探针，点选近期轨迹可查看分轮详情。「去复测」只预选账号与模型，需确认 Key 和模型后手动开始。原模型不在当前 Key 的可见目录时留空，需切换 Key 或另选模型。分组按当前目录筛选，不代表测试时的分组，已移除账号使用历史名称
+
+「最近报错」列出插件保留的调用失败及未取得判定记录，可按账号、分组、模型、来源与结果筛选。答错、疑似降级、结果未确认和重试后成功不计为报错。未生成测试记录的任务错误在「定时监控」查看
+
+测试记录页底部可按账号「清除历史」，需确认后删除该账号全部当前保留的题目／探针历史；宿主账号、题库、监控任务、次数和停用审计不变。已从宿主移除的账号仍可按历史选择清除。实际执行中的该账号暂不可清除；无当前执行的旧失败／未确认记录不永久阻塞清除。历史在确认后变化会拒绝陈旧删除，刷新后需重新确认。清除不可撤销，不自动重测，也会移除这些操作ID的历史去重凭证；监控已保存的次数与停用审计保留，最近详情可能因历史已清除而不可用。
 
 ## 门票探针边界
 

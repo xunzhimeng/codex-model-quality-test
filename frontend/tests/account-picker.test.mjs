@@ -1,0 +1,79 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import ts from 'typescript'
+import { createSSRApp } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import { compileScript, parse } from 'vue/compiler-sfc'
+
+const require = createRequire(import.meta.url)
+function load(file, imports = {}) {
+  let source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+  if (file.endsWith('.vue')) {
+    source = compileScript(parse(source).descriptor, { id: file, inlineTemplate: true }).content
+  }
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+  const exports = {}
+  new Function('require', 'exports', code)(name => imports[name] || require(name), exports)
+  return exports
+}
+const directory = load('directory.ts')
+const picker = load('account-picker.ts', { './directory': directory })
+const { accountOptions, filterOptions, updateSelection } = picker
+const AccountPicker = load('AccountPicker.vue', {
+  './AccountIdentity.vue': load('AccountIdentity.vue'), './directory': directory, './account-picker': picker,
+}).default
+
+function account(id, overrides = {}) {
+  return { id, name: id, groups: [], provider: 'openai', authentication_kind: 'oauth', enabled: true, probe_supported: true, proxy_configured: false, ...overrides }
+}
+
+test('跨分组追加时保留原选择，取消只影响筛选内账号', () => {
+  const group = { id: 'a', name: '第一组', enabled: true }
+  const accounts = [account('ID-1', { name: '甲', email: 'alpha@example.test', groups: [group] }), account('other')]
+  const selected = new Set(['other'])
+  const options = accountOptions(accounts, selected, 'question')
+  for (const query of ['甲', ' ALPHA ', '第一组', 'id-1']) {
+    const matches = filterOptions(options, query, 'a')
+    assert.deepEqual(updateSelection(selected, matches, true, 'question'), ['other', 'ID-1'])
+  }
+  const both = new Set(['other', 'ID-1'])
+  assert.deepEqual(updateSelection(both, filterOptions(options, '', 'ungrouped'), false, 'question'), ['ID-1'])
+  assert.deepEqual([...both], ['other', 'ID-1'])
+})
+
+test('按模式限制新增，停用账号和移除账号仍可取消', () => {
+  const accounts = [account('valid'), account('off', { enabled: false }), account('expired', { probe_supported: false }), account('key', { authentication_kind: 'api_key', probe_supported: false })]
+  for (const mode of ['question', 'probe', 'monitor']) {
+    const selected = new Set(['removed', 'off'])
+    const options = accountOptions(accounts, selected, mode)
+    assert.deepEqual(updateSelection(selected, options, true, mode), mode === 'question' ? ['removed', 'off', 'valid', 'expired', 'key'] : ['removed', 'off', 'valid'])
+    const kept = filterOptions(options, 'REMOVED', '')
+    assert.deepEqual(updateSelection(selected, kept, false, mode), ['off'])
+    assert.deepEqual(updateSelection(selected, options, false, mode), [])
+    assert.deepEqual(updateSelection(new Set(), options, true, mode), mode === 'question' ? ['valid', 'expired', 'key'] : ['valid'])
+  }
+})
+
+test('监控按剩余额度追加，已选无效账号也占名额，单选不能突破上限', () => {
+  const accounts = Array.from({ length: 60 }, (_, i) => account(String(i)))
+  const selected = new Set(['missing', '1', ...accounts.slice(10, 57).map(a => a.id)])
+  const options = accountOptions(accounts, selected, 'monitor')
+  const full = updateSelection(selected, options, true, 'monitor')
+  assert.deepEqual(full, [...selected, '0'])
+  assert.deepEqual(updateSelection(new Set(full), options.slice(-1), true, 'monitor'), full)
+  assert.deepEqual(updateSelection(new Set(full), options.slice(0, 1), false, 'monitor'), full.slice(1))
+})
+
+test('数千个账号仅渲染首屏分页，批量选择覆盖全部匹配账号', async () => {
+  const accounts = Array.from({ length: 3000 }, (_, i) => account(`user-${i}`, { proxy_configured: i === 1 }))
+  const html = await renderToString(createSSRApp(AccountPicker, { accounts, mode: 'probe', modelValue: [] }))
+  assert.match(html, /user-0/)
+  assert.match(html, /账号代理/)
+  assert.match(html, /服务器直连/)
+  assert.match(html, /下一页/)
+  assert.doesNotMatch(html, /user-2999/)
+  const options = accountOptions(accounts, new Set(), 'probe')
+  assert.equal(updateSelection(new Set(), filterOptions(options, 'user', ''), true, 'probe').length, 3000)
+})

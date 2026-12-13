@@ -1,3 +1,4 @@
+//! 处理插件管理请求与单账号测试，协调历史写入和在途互斥
 use crate::{
     accounts, key_scope, monitor, probe,
     questions::{self, Question},
@@ -191,7 +192,17 @@ impl App {
                     .await?;
                     for a in page.accounts {
                         let identity = info.get(&a.account_id).ok_or("账号目录已变化，请刷新")?;
-                        accounts.push(json!({"id":a.account_id,"name":accounts::label(&a,identity),"email":a.email,"provider":a.provider_id,"authentication_kind":a.authentication_kind,"enabled":a.enabled,"probe_supported":probe::eligibility(&a).is_ok(),"proxy_configured":identity.proxy_endpoint.as_ref().is_some_and(|s|!s.is_empty())}));
+                        accounts.push(json!({
+                            "id": a.account_id,
+                            "name": accounts::label(&a, identity),
+                            "email": identity.email.as_ref().or(a.email.as_ref()),
+                            "groups": identity.groups,
+                            "provider": a.provider_id,
+                            "authentication_kind": a.authentication_kind,
+                            "enabled": a.enabled,
+                            "probe_supported": probe::eligibility(&a).is_ok(),
+                            "proxy_configured": identity.proxy_endpoint.as_ref().is_some_and(|s| !s.is_empty())
+                        }));
                     }
                     cursor = page.next_cursor;
                     if cursor.is_none() {

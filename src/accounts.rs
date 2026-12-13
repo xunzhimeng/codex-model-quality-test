@@ -1,3 +1,4 @@
+//! 读取宿主账号身份与分组，按当前账号校验模型范围并执行停用
 use gateway_plugin_sdk::{
     call::{
         host::AuthRuntimeAccount,
@@ -22,9 +23,11 @@ pub struct AccountInfo {
     #[serde(rename = "outboundProxyEndpoint")]
     pub proxy_endpoint: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct GroupRef {
     pub id: String,
+    name: String,
+    enabled: bool,
 }
 #[derive(Deserialize)]
 pub struct ModelAccess {
@@ -155,19 +158,14 @@ pub async fn get(host: &HostClient, id: &str) -> Result<AccountInfo, String> {
 }
 
 pub fn label(account: &AuthRuntimeAccount, info: &AccountInfo) -> String {
-    let preferred = if account.authentication_kind == "api_key" {
-        [
-            info.notes.as_deref(),
-            Some(info.name.as_str()),
-            info.email.as_deref(),
-        ]
-    } else {
-        [
-            info.notes.as_deref(),
-            info.email.as_deref(),
-            Some(info.name.as_str()),
-        ]
-    };
+    // 宿主本地名称才是别称，默认名称或邮箱占位不应遮住旧账号的备注
+    let email = info.email.as_deref().map(str::trim);
+    let name = info.name.trim();
+    let preferred = [
+        (!email.is_some_and(|value| value.eq_ignore_ascii_case(name))).then_some(name),
+        info.notes.as_deref(),
+        email,
+    ];
     preferred
         .into_iter()
         .flatten()
