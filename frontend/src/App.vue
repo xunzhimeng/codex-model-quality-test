@@ -266,7 +266,7 @@ onMounted(reload)
           <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="path" /></svg>{{ title }}
         </button>
       </nav>
-      <button v-if="tab !== 'monitor'" class="refresh" :disabled="loading || running || bankSaving" @click="reload">
+      <button v-if="tab !== 'monitor'" class="refresh" :class="{ 'is-loading': loading }" :aria-label="loading ? '正在加载' : '刷新'" title="刷新" :disabled="loading || running || bankSaving" @click="reload">
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 4v6h-6 M21 10a9 9 0 1 0-1 7" /></svg>{{ loading ? '正在加载' : '刷新' }}
       </button>
     </div>
@@ -313,8 +313,8 @@ onMounted(reload)
           <label v-if="mode === 'question'">思考强度<select v-model="effort"><option value="default">默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="max">最高</option></select></label>
           <label>并行账号数<select v-model="concurrency"><option v-for="n in 4" :key="n" :value="n">{{ n }}</option></select></label>
         </div>
-        <p v-if="mode === 'probe'" class="muted">未配置代理时服务器直连，已配置代理时固定使用账号代理，失败不回退直连</p>
-        <p v-else class="muted">题目测试会使用所选 Key 的额度</p>
+        <p v-if="mode === 'probe'" class="muted field-hint">未配置代理时服务器直连，已配置代理时固定使用账号代理，失败不回退直连</p>
+        <p v-else class="muted field-hint">题目测试会使用所选 Key 的额度</p>
         <AccountPicker v-model="selectedAccounts" :accounts="catalog.accounts" :mode="mode" />
         <template v-if="mode === 'question'">
           <div class="selection-header"><strong>测试题目 <span class="muted">已选 {{ selectedQuestions.length }} / {{ catalog.questions.length }}</span></strong>
@@ -325,7 +325,7 @@ onMounted(reload)
         </template>
       </fieldset>
       <div class="runbar">
-        <span aria-live="polite">{{ running ? `已完成 ${completed} / ${total}` : `${selectedAccounts.length} 个账号 · ${planned} 项测试` }}</span>
+        <span class="num" aria-live="polite">{{ running ? `已完成 ${completed} / ${total}` : `${selectedAccounts.length} 个账号 · ${planned} 项测试` }}</span>
         <button v-if="running" :disabled="stopping" @click="stopping = true">{{ stopping ? '等待进行中的任务结束' : '停止后续任务' }}</button>
         <button v-else class="primary" :disabled="loading || !planned || !validModel" @click="run">{{ mode === 'probe' ? '开始探针' : '开始测试' }}</button>
       </div>
@@ -356,16 +356,23 @@ onMounted(reload)
           </tr></tbody>
         </table></div>
       </details>
+      <div v-if="pageRecords.length" class="record-head" aria-hidden="true">
+        <span>账号</span>
+        <span>项目与模型</span>
+        <span>结果</span>
+        <span>时间与耗时</span>
+        <span>操作</span>
+      </div>
       <div v-for="r in pageRecords" :key="r.id" class="record-line">
         <AccountIdentity :account="directory.get(r.account_id)" :fallback="r.account_name || r.account_id" />
-        <div>{{ r.question_title || (r.metrics.source === 'scheduled' ? '定时探针' : '门票探针') }}<small>{{ r.model }}{{ r.mode === 'question' ? ` · ${r.effort}` : '' }}</small></div>
+        <div><span class="record-title">{{ r.question_title || (r.metrics.source === 'scheduled' ? '定时探针' : '门票探针') }}</span><small>{{ r.model }}{{ r.mode === 'question' ? ` · ${r.effort}` : '' }}</small></div>
         <div><span class="badge" :class="resultView(r).className">{{ resultView(r).label }}</span><small v-if="resultView(r).attempts">{{ resultView(r).attempts }}</small></div>
-        <div class="muted">{{ time(r.started_at_ms) }}<small>{{ seconds(r.latency_ms) }}</small></div>
+        <div class="muted record-time">{{ time(r.started_at_ms) }}<small>{{ seconds(r.latency_ms) }}</small></div>
         <button class="text-button" @click="showDetail(r)">详情</button>
       </div>
       <p v-if="!displayedRecords.length" class="empty">{{ loading ? '正在加载' : records.length && tab === 'history' ? '没有匹配的测试记录' : '暂无测试结果' }}</p>
       <div v-if="pageCount > 1" class="inline pages"><button :disabled="page === 1" @click="page--">上一页</button>{{ page }} / {{ pageCount }}<button :disabled="page === pageCount" @click="page++">下一页</button></div>
-      <div v-if="tab === 'history' && records.length" class="runbar">
+      <div v-if="tab === 'history' && records.length" class="runbar danger-zone">
         <strong>按账号清除历史</strong>
         <div class="inline">
           <select v-model="historyDeleteAccountId" aria-label="选择要清除历史的账号" :disabled="loading || running || !historyAccountOptions.length">
@@ -388,8 +395,8 @@ onMounted(reload)
       <template v-if="current">
         <div class="section-head"><strong id="detail-title">测试详情</strong><button @click="dialog?.close()">关闭</button></div>
         <AccountIdentity :account="directory.get(current.account_id)" :fallback="current.account_name || current.account_id" />
-        <p>{{ current.model }} · {{ time(current.started_at_ms) }} · {{ seconds(current.latency_ms) }}</p>
-        <p><span class="badge" :class="resultView(current).className">{{ resultView(current).label }}</span> {{ current.detail }}</p>
+        <p class="dialog-meta">{{ current.model }} · {{ time(current.started_at_ms) }} · {{ seconds(current.latency_ms) }}</p>
+        <p class="dialog-result"><span class="badge" :class="resultView(current).className">{{ resultView(current).label }}</span> {{ current.detail }}</p>
         <template v-if="current.prompt"><h4>测试题目</h4><pre>{{ current.prompt }}</pre><h4>模型回答</h4><pre>{{ current.answer || '暂无完整回答' }}</pre><p>标准答案 {{ current.expected }}</p></template>
         <ProbeDetails v-if="current.mode === 'probe'" :metrics="current.metrics" />
         <details><summary>原始执行指标</summary><p class="muted">操作ID {{ current.id }}</p><pre>{{ JSON.stringify(current.metrics, null, 2) }}</pre></details>

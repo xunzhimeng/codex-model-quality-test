@@ -7,6 +7,9 @@ import vm from 'node:vm'
 test('管理页生产产物使用完整经典脚本及已声明资源', () => {
   const html = readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8')
   const script = readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8')
+  // CPR 组装 iframe 时会解析 CSS 的 url()，内嵌图片也会被当成未注册资源拒绝
+  const css = readFileSync(new URL('../../web/style.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(css, /url\(\s*['"]?data:/i)
   const manifest = JSON.parse(readFileSync(new URL('../../plugin.json', import.meta.url), 'utf8'))
   assert.doesNotMatch(html, /type\s*=\s*["']module["']/i)
   assert.doesNotMatch(html, /modulepreload/i)

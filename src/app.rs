@@ -167,6 +167,9 @@ impl App {
             id: id.to_owned(),
         })
     }
+    pub(crate) fn slots_full(&self) -> bool {
+        self.slots.available_permits() == 0
+    }
     pub(crate) fn account_busy(&self, id: &str) -> bool {
         self.accounts
             .lock()
@@ -315,6 +318,9 @@ impl App {
                 .await?;
                 json_response(200, &json!({"saved":true}))
             }
+            ("GET", "monitor/groups") => {
+                json_response(200, &json!({"groups":accounts::groups(host).await?}))
+            }
             ("GET", "monitor") => json_response(200, &self.monitor.snapshot(host).await?),
             ("POST", "monitor") => {
                 let request: monitor::Save = decode(&call.payload)?;
@@ -422,7 +428,10 @@ impl App {
             // 历史只用于同操作ID去重，不代表当前会话仍有调用；实际并发由账号锁控制。
             history.append(record.clone())?;
             if let Some(generation) = &monitor_generation
-                && !self.monitor.begin(host, &request, generation).await?
+                && !self
+                    .monitor
+                    .begin(host, &request, generation, &identity)
+                    .await?
             {
                 return Err("监控已暂停、设置变更或触及时间与次数限制，本轮未执行".into());
             }
@@ -473,6 +482,9 @@ impl App {
         }
         record.metrics["client_key_id"] = json!(request.client_key_id);
         record.metrics["source"] = json!(if scheduled { "scheduled" } else { "manual" });
+        if monitor_generation.as_ref().is_some_and(|ctx| ctx.awakened) {
+            record.metrics["idle_wakeup"] = json!(true);
+        }
         // 先检查结果容量，不在监控停用的宿主回调期间持有历史锁。
         record = {
             let _guard = self.history.lock().await;

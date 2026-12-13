@@ -17,6 +17,9 @@ pub struct AccountInfo {
     pub email: Option<String>,
     pub notes: Option<String>,
     pub enabled: bool,
+    pub provider: String,
+    #[serde(rename = "authenticationKind")]
+    pub authentication_kind: String,
     pub groups: Vec<GroupRef>,
     #[serde(rename = "modelAccess")]
     pub model_access: ModelAccess,
@@ -27,7 +30,7 @@ pub struct AccountInfo {
 pub struct GroupRef {
     pub id: String,
     name: String,
-    enabled: bool,
+    pub enabled: bool,
 }
 #[derive(Deserialize)]
 pub struct ModelAccess {
@@ -45,8 +48,8 @@ impl ModelAccess {
     }
 }
 #[derive(Deserialize)]
-struct Page {
-    items: Vec<AccountInfo>,
+struct Page<T = AccountInfo> {
+    items: Vec<T>,
     page: PageMeta,
 }
 #[derive(Deserialize)]
@@ -117,6 +120,24 @@ pub async fn admin<T: DeserializeOwned>(
         let _ = response.body.close().await;
     }
     result
+}
+
+// 空组也可提前配置，不能只从已有账号反推分组目录
+pub async fn groups(host: &HostClient) -> Result<Vec<GroupRef>, String> {
+    let mut groups = Vec::new();
+    for page in 1..=50 {
+        let data: Page<GroupRef> = admin(
+            host,
+            format!("/api/admin/account-groups/options?page={page}&pageSize=100"),
+            None,
+        )
+        .await?;
+        groups.extend(data.items);
+        if page >= data.page.total_pages {
+            return Ok(groups);
+        }
+    }
+    Err("分组超过5000个，无法完整加载".into())
 }
 
 pub async fn list(host: &HostClient) -> Result<BTreeMap<String, AccountInfo>, String> {
@@ -212,6 +233,8 @@ mod tests {
             email: account.email.clone(),
             notes: Some("主力账号".into()),
             enabled: true,
+            provider: "openai".into(),
+            authentication_kind: "oauth".into(),
             groups: vec![],
             model_access: ModelAccess {
                 mode: "all".into(),

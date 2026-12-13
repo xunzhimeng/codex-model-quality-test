@@ -96,6 +96,10 @@ class Host:
         self.account_notes = '测试账号'
         self.account_name = 'OpenAI 账号'
         self.account_groups = [{'id':'fixture-group','name':'主力组','enabled':True,'color':'teal'}]
+        self.group_options = [*self.account_groups,
+            {'id':'empty-group','name':'空组','enabled':True,'color':'teal'},
+            {'id':'disabled-group','name':'已停用','enabled':False,'color':'teal'}]
+        self.extra_accounts = []
         self.disable_count = 0
         self.dispatch_status = 200
         self.http_status = 200
@@ -114,12 +118,12 @@ class Host:
         self.pending_resumes = []
         self.resume_requested = threading.Event()
         self.write_lock = threading.Lock()
-        self.write({'type':'hello','handshake':{'protocol_version':7,'artifact_sha256':'0'*64,'plugin_id':'xunzhimeng.model-quality-test','instance_id':'fixture','generation':1,'incarnation':'fixture-1','configuration':{},'contributes':{'maintenance':{'id':'xunzhimeng.model-quality-test.maintenance','version':1,'stages':['maintenance']},'management':{'id':'xunzhimeng.model-quality-test.management','version':2,'stages':['management']}}}})
+        self.write({'type':'hello','handshake':{'protocol_version':7,'artifact_sha256':'0'*64,'plugin_id':'xunzhimeng.model-quality-test','instance_id':'fixture','generation':1,'incarnation':'fixture-1','configuration':{},'contributes':{'observer':{'id':'xunzhimeng.model-quality-test.observer','version':2,'stages':['observation']},'maintenance':{'id':'xunzhimeng.model-quality-test.maintenance','version':1,'stages':['maintenance']},'management':{'id':'xunzhimeng.model-quality-test.management','version':2,'stages':['management']}}}})
         threading.Thread(target=self.reader, daemon=True).start()
         message,_ = self.messages.get(timeout=5)
         assert message['type'] == 'ready' and message['protocol_version'] == 7, message
         self.call_budgets=message['call_budgets']
-        assert self.call_budgets=={'management':120000,'maintenance':210000},message
+        assert self.call_budgets=={'management':120000,'maintenance':210000,'observation':210000},message
         self.next_id = 11
         self.registration = self.call('management.register', stage='registration')
         # 先检查相对路由，再按注册表分发，避免桩直接接受宿主会拒绝的路径。
@@ -181,7 +185,11 @@ class Host:
             if method=='host.auth.list': payload=dump({'accounts':[account] if self.account_exists else [],'next_cursor':None})
             elif method=='host.auth.get_runtime':
                 if self.on_account_read:self.on_account_read()
-                if not self.account_exists or request.get('account_id')!='fixture-account':
+                extra=next((a for a in self.extra_accounts if a['id']==request.get('account_id')),None)
+                if extra:
+                    account.update(account_id=extra['id'],provider_id=extra.get('provider','openai'),
+                                   authentication_kind=extra.get('authenticationKind','oauth'),enabled=extra.get('enabled',True))
+                elif not self.account_exists or request.get('account_id')!='fixture-account':
                     self.write({'type':'error','id':msg['id'],'error':{'code':'invalid_input','message':'account not found','send_state':'not_sent'}})
                     return
                 payload=dump(account)
@@ -252,8 +260,14 @@ class Host:
             if uri.path=='/api/admin/accounts':
                 assert params['method']=='GET' and not body
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
-                items=[{'id':'fixture-account','name':self.account_name,'email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':self.account_groups,'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}] if self.account_exists else []
+                primary={'id':'fixture-account','provider':'openai','authenticationKind':'oauth','name':self.account_name,'email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':self.account_groups,'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}
+                items=[primary] if self.account_exists else []
+                items.extend({**primary,**row} for row in self.extra_accounts)
                 data={'items':items, 'page':{'totalPages':1}}
+            elif uri.path=='/api/admin/account-groups/options':
+                assert params['method']=='GET' and not body
+                assert parse_qs(uri.query)=={'page':['1'],'pageSize':['100']}
+                data={'items':self.group_options,'page':{'totalPages':1}}
             elif uri.path=='/api/admin/account-groups':
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
                 data={'items':[{'id':'fixture-group','enabled':self.group_enabled}],'page':{'totalPages':1}}
@@ -282,12 +296,20 @@ class Host:
 
         else: raise AssertionError('unexpected callback '+method)
         self.write({'type':'result','id':msg['id'],'result':result},payload)
-    def call(self, method, path=None, body=None, stage='management'):
+    def completed(self, request_id, account_id='fixture-account', completed_at_ms=None):
+        data={'event_id':request_id+':terminal','request_id':request_id,'config_revision':1,
+              'operation':'generate','provider':'openai','account_id':account_id,
+              'client_key_id':'fixture-key','upstream_model':'fixture-model',
+              'completed_at_ms':int(time.time()*1000) if completed_at_ms is None else completed_at_ms,
+              'terminal':{'outcome':'succeeded','send_state':'sent','attempt_count':1,'client_status_code':200},'usage':{}}
+        return self.call('observer.observe',stage='observation',params={'event':'request_completed','data':data})
+    def call(self, method, path=None, body=None, stage='management', *, params=None):
         if path is not None:
             assert (method, path) in self.routes, 'request is not a registered relative route'
+            params={'method':method,'path':path,'query':'','content_type':'application/json' if body is not None else None,'headers':[{'name':'authorization','value':list(b'fixture-admin-not-real')}]}
+        elif params is None:params={}
         id=self.next_id; self.next_id+=2
         self.scheduling[id]=('running',0)
-        params={} if path is None else {'method':method,'path':path,'query':'','content_type':'application/json' if body is not None else None,'headers':[{'name':'authorization','value':list(b'fixture-admin-not-real')}]}
         self.write({'type':'call','id':id,'method':method if path is None else 'management.handle','context':{'call_id':id,'instance_id':'fixture','generation':1,'incarnation':'fixture-1','stage':stage,'timeout_ms':self.call_budgets.get(stage,5000 if stage=='registration' else 120000),'resource_stream':False,'resource_scope_id':str(id)},'params':params},dump(body) if body is not None else b'')
         while True:
             msg,payload=self.messages.get(timeout=self.call_budgets.get(stage,35000)/1000+10)
@@ -1453,6 +1475,152 @@ class Integration(unittest.TestCase):
         self.host.account_enabled=True;self.host.model_policy={'mode':'denylist','models':['fixture-model']}
         status,_=self.save_monitor({'settings':saved['state']['settings'],'expected_generation':saved['state']['generation']})
         self.assertEqual(status,400)
+    def test_dynamic_group_selection_filters_members_and_preserves_fixed_mode(self):
+        status,result=self.host.call('GET','monitor/groups')
+        self.assertEqual(status,200,result)
+        self.assertCountEqual(result['groups'],[{k:g[k] for k in ('id','name','enabled')} for g in self.host.group_options])
+        main,second,disabled=self.host.group_options
+        self.host.account_groups=[main,second]
+        self.host.extra_accounts=[{'id':'excluded'}, {'id':'off','enabled':False},
+            {'id':'other-provider','provider':'xai'}, {'id':'other-auth','authenticationKind':'api_key'},
+            {'id':'ungrouped','groups':[]}, {'id':'unrelated','groups':[disabled]},
+            {'id':'second-only','groups':[second]}]
+        saved=self.configure_monitor(account_ids=[],group_ids=[main['id'],second['id']],excluded_account_ids=['excluded'])
+        settings=saved['state']['settings']
+        self.assertCountEqual(settings['account_ids'],['fixture-account','second-only'])
+        self.assertCountEqual(settings['group_ids'],[main['id'],second['id']])
+        self.assertEqual(settings['excluded_account_ids'],['excluded'])
+        second['enabled']=False
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['state']['settings']['account_ids'],['fixture-account'])
+        self.configure_monitor()
+        self.host.account_groups=[];second['enabled']=True
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['state']['settings']['account_ids'],['fixture-account'])
+        self.assertEqual(self.host.export_count,0)
+    def test_dynamic_empty_group_join_leave_and_rejoin_preserves_counts_not_confirmation(self):
+        saved=self.configure_monitor(account_ids=[],group_ids=['empty-group'],interval_minutes=10)
+        self.assertEqual(saved['state']['settings']['account_ids'],[])
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.export_count,0)
+        self.host.account_groups=[self.host.group_options[1]]
+        before=int(time.time()*1000)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        joined=self.monitor_snapshot()['state']
+        self.assertEqual(joined['settings']['account_ids'],['fixture-account'])
+        self.assertGreaterEqual(joined['accounts']['fixture-account']['next_due_ms'],before+600000)
+        self.assertLessEqual(joined['accounts']['fixture-account']['next_due_ms'],int(time.time()*1000)+600000)
+        self.assertEqual(self.host.export_count,0)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertIsNotNone(self.task_state()['accounts']['fixture-account']['confirm_due_ms'])
+        self.host.account_groups=[];self.due(confirmation=True)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['state']['settings']['account_ids'],[])
+        left=self.task_state()['accounts']['fixture-account']
+        self.assertIsNone(left['confirm_due_ms']);self.assertEqual(left['streak'],0)
+        self.host.account_groups=[self.host.group_options[1]]
+        self.host.call('plugin.reconcile',stage='maintenance')
+        returned=self.monitor_snapshot()
+        self.assertEqual(returned['state']['settings']['account_ids'],['fixture-account'])
+        self.assertEqual((returned['total_runs'],returned['daily_runs']),(1,1))
+        self.assertEqual(self.host.disable_count,0);self.assertEqual(self.host.proxy.connects,2)
+    def test_dynamic_group_overflow_skips_entire_task_and_recovers(self):
+        self.configure_monitor(account_ids=[],group_ids=['fixture-group'])
+        self.due()
+        self.host.extra_accounts=[{'id':f'member-{i:02d}'} for i in range(50)]
+        self.host.call('plugin.reconcile',stage='maintenance')
+        snapshot=self.monitor_snapshot()
+        self.assertIn('50',snapshot['state']['group_error'])
+        self.assertEqual(snapshot['total_runs'],0);self.assertEqual(self.host.export_count,0)
+        # 缩回小组，避免把独立的状态容量预留限制和成员数上限混为一谈
+        self.host.extra_accounts.clear()
+        self.host.call('plugin.reconcile',stage='maintenance')
+        state=self.monitor_snapshot()['state']
+        self.assertFalse(state.get('group_error'))
+        self.assertEqual(state['settings']['account_ids'],['fixture-account'])
+    def defer_idle(self,**settings):
+        self.configure_monitor(idle_backoff=True,**settings)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        state=self.task_state()['accounts']['fixture-account']
+        self.assertEqual(state['idle_backoff_level'],1)
+        self.assertGreater(state['next_due_ms'],int(time.time()*1000))
+        # 将等待起点回拨一秒，避免宿主与插件时钟处于同一毫秒
+        state['idle_deferred_since_ms']-=1000
+        return state
+    def test_completion_wakes_only_matching_idle_account_once_without_waiting_for_poll(self):
+        self.host.ticket_second='ticket-first'
+        idle=self.defer_idle(auto_disable=False)
+        now=int(time.time()*1000)
+        self.host.completed('other','other-account')
+        self.host.completed('old',completed_at_ms=idle['idle_deferred_since_ms']-1)
+        self.assertEqual(self.host.export_count,0)
+        self.assertEqual(self.task_state()['accounts']['fixture-account']['idle_backoff_level'],1)
+        self.host.completed('fresh',completed_at_ms=now)
+        state=self.task_state()['accounts']['fixture-account']
+        self.assertEqual(state['total_runs'],1);self.assertEqual(self.host.proxy.connects,2)
+        self.assertIsNone(state.get('idle_deferred_since_ms'));self.assertEqual(state.get('idle_backoff_level',0),0)
+        self.host.completed('fresh',completed_at_ms=now)
+        self.host.completed('not-idle')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(self.host.proxy.connects,2)
+    def test_eightfold_idle_completion_after_restart_respects_group_and_original_account(self):
+        self.defer_idle(account_ids=[],group_ids=['fixture-group'],auto_disable=False)
+        for _ in range(2):
+            self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.task_state()['accounts']['fixture-account']['idle_backoff_level'],3)
+        states=self.host.states
+        self.host.close();self.host=Host();self.host.states=states
+        self.host.ticket_second='ticket-first'
+        self.host.completed('wake-after-restart')
+        self.assertEqual(self.host.usage_queries,[])
+        record=self.host.states['history']['value']['records'][-1]
+        self.assertEqual(record['account_id'],'fixture-account')
+        self.assertTrue(record['metrics']['idle_wakeup'])
+        self.assertEqual(record['metrics']['source'],'scheduled')
+        self.assertEqual(self.host.proxy.connects,2)
+        self.assertEqual(self.monitor_snapshot()['daily_runs'],1)
+    def test_completion_after_leaving_group_does_not_start_probe_or_disable(self):
+        self.defer_idle(account_ids=[],group_ids=['fixture-group'],degradation_policy='immediate')
+        self.host.account_groups=[]
+        self.host.completed('left-before-wake')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+        self.assertEqual(self.host.export_count,0);self.assertEqual(self.host.disable_count,0)
+    def test_leaving_group_during_probe_cancels_automatic_disable(self):
+        self.defer_idle(account_ids=[],group_ids=['fixture-group'],degradation_policy='immediate')
+        self.host.on_stream=lambda:setattr(self.host,'account_groups',[])
+        self.host.completed('left-during-wake')
+        self.assertEqual(self.host.proxy.connects,2);self.assertEqual(self.host.disable_count,0)
+        self.assertTrue(self.host.account_enabled)
+        self.assertIn('分组',self.monitor_snapshot()['state']['last_error'])
+    def test_completion_serializes_multiple_idle_tasks_and_preserves_pending_wake(self):
+        self.configure_monitor(idle_backoff=True,auto_disable=False)
+        self.assertEqual(self.new_task(idle_backoff=True)[0],200)
+        for task in self.host.states['monitor']['value']['tasks']:
+            task['state']['accounts']['fixture-account']['next_due_ms']=0
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.host.ticket_second='ticket-first'
+        self.host.completed('two-tasks')
+        self.assertEqual(self.host.proxy.connects,2)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.proxy.connects,4)
+        self.assertEqual([t['daily_runs'] for t in self.host.call('GET','monitor')[1]['tasks']],[1,1])
+    def test_completion_respects_pause_and_daily_limit(self):
+        state=self.defer_idle(daily_max=1)
+        state.update(total_runs=1,daily_runs=1,count_day=self.monitor_snapshot()['state']['accounts']['fixture-account']['count_day'])
+        self.host.completed('over-quota')
+        self.assertEqual(self.host.export_count,0)
+        self.defer_idle(daily_max=2)
+        self.assertEqual(self.control(True)[0],200)
+        self.host.completed('paused')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(self.host.export_count,0)
+    def test_completion_does_not_run_due_confirmation_in_place_of_maintenance(self):
+        self.defer_idle()
+        self.host.completed('wake')
+        self.assertIsNotNone(self.task_state()['accounts']['fixture-account']['confirm_due_ms'])
+        self.due(confirmation=True)
+        self.host.completed('another')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(self.host.disable_count,0)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],2);self.assertEqual(self.host.disable_count,1)
     def test_idle_backoff_doubles_up_to_three_times_restores_on_new_request_and_keeps_confirmation(self):
         def usage_record(started_ms,account='fixture-account'):
             return {'id':f'req-{started_ms}','data':{'client_key_ref':'fixture-key','provider':'openai','account_ref':account,'requested_model':'fixture-model','model':'fixture-model','protocol':'openai','operation':'responses','endpoint':'/v1/responses','client_transport':'http_sse','service_tier':None,'started_at_ms':started_ms,'completed_at_ms':started_ms+10,'outcome':'succeeded','tokens':{'input_tokens':'10','output_tokens':'5','cached_input_tokens':None,'cache_write_input_tokens':None,'reasoning_output_tokens':None,'image_input_tokens':None,'image_output_tokens':None,'total_tokens':'15'},'cost':{'kind':'unavailable'}},'billing_snapshot':None,'provider_observation':None}

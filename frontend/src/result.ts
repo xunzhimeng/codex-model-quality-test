@@ -10,7 +10,7 @@ export interface Round {
 }
 export interface ProbeMetrics {
   failure?: Failure | null; attempt_count?: number; retry_stop?: string | null; attempts?: Attempt[]; rounds?: Round[]
-  source?: string; transport?: string; client_key_id?: string; key_billed?: boolean; criterion?: string; new_ticket?: boolean
+  source?: string; idle_wakeup?: boolean; transport?: string; client_key_id?: string; key_billed?: boolean; criterion?: string; new_ticket?: boolean
   monitor?: { task_id?: string; task_name?: string; confirmation?: boolean; streak?: number; threshold?: number; action?: string; detail?: string }
 }
 interface Result { status: string; detail?: string | null; metrics?: unknown }

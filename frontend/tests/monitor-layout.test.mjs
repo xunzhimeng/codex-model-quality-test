@@ -34,18 +34,24 @@ function task(name, scheduled, paused, ids = []) {
   }
 }
 
-async function panel() {
+async function panel({ accounts = [account], getGroups, settings = {}, groupError } = {}) {
   const tasks = [task('Alpha', true, false, ['a', 'removed']), task('Beta', true, true), task('Gamma', false, true)]
   tasks[0].state.last_error = '后台错误摘要'
+  Object.assign(tasks[0].state.settings, settings)
+  tasks[0].state.group_error = groupError
   const calls = [], events = []
-  const api = { request: async (...args) => { calls.push(args); return { tasks, control_revision: 4 } } }
+  const api = { request: async (...args) => {
+    calls.push(args)
+    if (args[0] === 'monitor/groups') return getGroups()
+    return { tasks, defaults: tasks[1].state.settings, control_revision: 4 }
+  } }
   let mounted, tree
   const component = load('MonitorPanel.vue', {
     vue: { ...vue, onMounted: callback => { mounted = callback } }, './api': api,
     './models': load('models.ts', { './api': api }), './result': load('result.ts'), './directory': directory,
     './AccountIdentity.vue': identity, './AccountPicker.vue': accountPicker,
   }).default
-  const render = component.setup({ accounts: [account], keys: [] }, { emit: (...args) => events.push(args) })
+  const render = component.setup({ accounts, keys: [] }, { emit: (...args) => events.push(args) })
   await mounted()
   // 用真实模板渲染快照，直接触发对应控件的处理器，不依赖浏览器 DOM
   const html = () => renderToString(vue.createSSRApp({ render: () => (tree = render({}, [])) }))
@@ -56,7 +62,14 @@ async function panel() {
   const find = predicate => [...nodes(tree)].find(predicate).props
   const button = label => find(node => node.type === 'button' && (node.children === label || node.props?.['aria-label'] === label))
   const search = value => find(node => node.props?.type === 'search')['onUpdate:modelValue'](value)
-  return { html, button, search, calls, events, tasks, find }
+  const submit = () => find(node => node.type === 'form').onSubmit({ preventDefault() {} })
+  const checkbox = id => find(node => node.props?.type === 'checkbox' && node.props.value === id)
+  const edit = async () => {
+    await html()
+    await button('编辑任务 Alpha').onClick({ currentTarget: null })
+    return html()
+  }
+  return { html, button, search, calls, events, tasks, find, submit, checkbox, edit }
 }
 
 test('进入监控页加载任务，状态计数互斥，搜索与状态筛选可组合并清除', async () => {
@@ -112,4 +125,133 @@ test('编辑保留移除账号提示，选择变更只写入草稿，保存带�
   assert.equal(body.expected_generation, 'v1')
   assert.deepEqual(body.settings.account_ids, ['a'])
   assert.match(await html(), /已保存，复测命中清零/)
+})
+
+const group = account.groups[0]
+const second = { id: 'second', name: '二组', enabled: true }
+const empty = { id: 'empty', name: '空分组', enabled: true }
+const disabled = { id: 'off', name: '旧分组', enabled: false }
+const getGroups = () => ({ groups: [group, second, empty, disabled] })
+
+test('固定账号编辑不请求分组，切换后可选择空组并显式清空固定名单', async () => {
+  const { edit, html, button, checkbox, calls, submit } = await panel({ getGroups })
+  await edit()
+  assert.deepEqual(calls, [['monitor']])
+  await button('按分组').onClick()
+  assert.match(await html(), /空分组/)
+  assert.deepEqual(calls.at(-1), ['monitor/groups'])
+  assert.ok(button('保存任务').disabled)
+  assert.ok(checkbox('off').disabled)
+  checkbox('empty')['onUpdate:modelValue'](['empty'])
+  assert.match(await html(), /预计监控 0 个账号/)
+  assert.equal(button('保存任务').disabled, false)
+  await submit()
+  const { settings } = calls.at(-1)[1]
+  assert.deepEqual(settings.account_ids, [])
+  assert.deepEqual(settings.group_ids, ['empty'])
+  assert.deepEqual(settings.excluded_account_ids, [])
+})
+
+test('多分组只计去重后的启用 OAuth 账号，单独排除不修改同步快照，快捷关闭不回传同步成员', async () => {
+  const accounts = [
+    { ...account, groups: [group, second] }, { ...account, id: 'b', groups: [second], probe_supported: false },
+    { ...account, id: 'c', enabled: false }, { ...account, id: 'd', provider: 'other' }, { ...account, id: 'e', authentication_kind: 'key' },
+  ]
+  const settings = { group_ids: ['g', 'second'], account_ids: ['a'], excluded_account_ids: ['gone'] }
+  const { html, button, edit, checkbox, submit, calls, tasks } = await panel({ accounts, getGroups, settings, groupError: '分组同步失败，本任务未执行' })
+  const page = await html()
+  assert.match(page, /上次同步 1 个账号/)
+  assert.match(page, /分组同步失败，本任务未执行/)
+  await button('关闭任务 Alpha').onClick()
+  assert.deepEqual(calls.at(-1)[1].settings.account_ids, [])
+  assert.deepEqual(calls.at(-1)[1].settings.group_ids, settings.group_ids)
+  assert.match(await edit(), /预计监控 2 个账号/)
+  checkbox('gone')['onUpdate:modelValue']([])
+  await html()
+  checkbox('b')['onUpdate:modelValue'](['b'])
+  assert.match(await html(), /预计监控 1 个账号/)
+  await submit()
+  const saved = calls.at(-1)[1].settings
+  assert.deepEqual(saved.account_ids, [])
+  assert.deepEqual(saved.excluded_account_ids, ['b'])
+  assert.deepEqual(tasks[0].state.settings.account_ids, ['a'])
+  assert.deepEqual(tasks[0].state.settings.excluded_account_ids, ['gone'])
+})
+
+test('失效分组允许移除，切回固定账号显式清除分组与排除名单', async () => {
+  const { edit, html, button, checkbox, find, calls, submit } = await panel({ getGroups, settings: { group_ids: ['g', 'off', 'missing'], excluded_account_ids: ['a'] } })
+  await edit()
+  assert.ok(button('保存任务').disabled)
+  for (const id of ['off', 'missing']) assert.equal(checkbox(id).disabled, false)
+  checkbox('off')['onUpdate:modelValue'](['g'])
+  await html()
+  assert.equal(button('保存任务').disabled, false)
+  await button('固定账号').onClick()
+  await html()
+  find(node => node.type === accountPicker.default)['onUpdate:modelValue'](['a'])
+  await submit()
+  const saved = calls.at(-1)[1].settings
+  assert.deepEqual(saved.group_ids, [])
+  assert.deepEqual(saved.excluded_account_ids, [])
+  assert.deepEqual(saved.account_ids, ['a'])
+})
+
+test('分组加载中可以切换固定账号，过期失败不覆盖当前目录', async () => {
+  let rejectFirst
+  const first = new Promise((_, reject) => { rejectFirst = reject })
+  let attempts = 0
+  const { edit, html, button } = await panel({ getGroups: () => ++attempts === 1 ? first : getGroups() })
+  await edit()
+  const pending = button('按分组').onClick()
+  assert.match(await html(), /正在加载分组/)
+  assert.ok(button('保存任务').disabled)
+  await button('固定账号').onClick()
+  await html()
+  assert.equal(button('保存任务').disabled, false)
+  await button('按分组').onClick()
+  rejectFirst(new Error('过期错误'))
+  await pending
+  const page = await html()
+  assert.match(page, /空分组/)
+  assert.doesNotMatch(page, /过期错误/)
+})
+
+test('不截断超限成员，排除到 50 人后可保存，分组与排除名单各限 50', async () => {
+  const accounts = Array.from({ length: 51 }, (_, i) => ({ ...account, id: `account-${i}` }))
+  const groups = Array.from({ length: 50 }, (_, i) => ({ ...group, id: `group-${i}` }))
+  const { edit, html, checkbox, button, submit, calls } = await panel({ accounts, settings: { group_ids: ['g', ...groups.slice(1).map(g => g.id)] }, getGroups: () => ({ groups: [group, ...groups] }) })
+  assert.match(await edit(), /预计监控 51 个账号/)
+  assert.ok(checkbox('group-0').disabled)
+  assert.ok(button('保存任务').disabled)
+  await submit()
+  assert.deepEqual(calls, [['monitor'], ['monitor/groups']])
+  checkbox('account-0')['onUpdate:modelValue'](['account-0'])
+  assert.match(await html(), /预计监控 50 个账号/)
+  assert.equal(button('保存任务').disabled, false)
+  checkbox('account-0')['onUpdate:modelValue'](accounts.slice(1).map(a => a.id))
+  await html()
+  assert.ok(checkbox('account-0').disabled)
+  assert.equal(checkbox('account-1').disabled, false)
+})
+
+test('创建任务时分组请求失败可重试，目录恢复后重新校验选择', async () => {
+  let failed = true
+  const { html, button, calls, checkbox } = await panel({ getGroups: () => {
+    if (failed) throw new Error('目录暂不可用')
+    return getGroups()
+  } })
+  await html()
+  await button('创建任务').onClick({ currentTarget: null })
+  await html()
+  assert.deepEqual(calls, [['monitor']])
+  await button('按分组').onClick()
+  assert.match(await html(), /目录暂不可用/)
+  assert.ok(button('保存任务').disabled)
+  failed = false
+  await button('重试').onClick()
+  assert.doesNotMatch(await html(), /目录暂不可用/)
+  assert.ok(button('保存任务').disabled)
+  checkbox('g')['onUpdate:modelValue'](['g'])
+  await html()
+  assert.equal(button('保存任务').disabled, false)
 })

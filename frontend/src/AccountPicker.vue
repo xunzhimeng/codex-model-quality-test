@@ -42,18 +42,13 @@ function change(rows: AccountOption[], add: boolean) {
 <template>
   <section class="picker" aria-label="选择账号">
     <div class="selection-header">
-      <div class="inline">
+      <div class="inline picker-title">
         <strong>{{ mode === 'monitor' ? '监控账号' : '账号' }}</strong>
         <span class="badge healthy" role="status">已选 {{ selected.size }}<template v-if="mode === 'monitor'"> / {{ monitorLimit }}</template></span>
-        <span class="muted">匹配 {{ matches.length }}</span>
       </div>
-      <div class="inline actions">
-        <label class="choice"><input v-model="selectedOnly" type="checkbox">只看已选</label>
-        <button v-if="!selectedOnly" type="button" :disabled="!remaining || !eligible.length" @click="change(eligible, true)">
-          {{ !remaining ? '已达上限' : eligible.length > remaining ? `选择前 ${remaining} 个可选账号` : '选择筛选结果' }}
-        </button>
-        <button type="button" :disabled="!canRemove" @click="change(matches, false)">取消筛选内已选</button>
-        <button type="button" class="text-button" :disabled="!selected.size" @click="emit('update:modelValue', [])">清空全部</button>
+      <div class="inline global-actions">
+        <label class="choice view-toggle"><input v-model="selectedOnly" type="checkbox">只看已选</label>
+        <button type="button" class="text-button clear-all" :disabled="!selected.size" @click="emit('update:modelValue', [])">清空全部</button>
       </div>
     </div>
     <div class="filters">
@@ -63,6 +58,15 @@ function change(rows: AccountOption[], add: boolean) {
         <option value="ungrouped">未分组</option>
         <option v-for="item in groups" :key="item.id" :value="item.id">{{ item.name }}{{ item.enabled ? '' : ' · 已停用' }}</option>
       </select>
+    </div>
+    <div class="inline actions batch-bar">
+      <span class="muted scope-count num">匹配 {{ matches.length }}</span>
+      <div class="inline batch-buttons">
+        <button v-if="!selectedOnly" type="button" class="batch-select" :disabled="!remaining || !eligible.length" @click="change(eligible, true)">
+          {{ !remaining ? '已达上限' : eligible.length > remaining ? `选择前 ${remaining} 个可选账号` : '选择筛选结果' }}
+        </button>
+        <button type="button" :disabled="!canRemove" @click="change(matches, false)">取消筛选内已选</button>
+      </div>
     </div>
     <div ref="list" class="account-list">
       <label v-for="row in visible" :key="row.id" class="choice option" :class="{ chosen: selected.has(row.id) }">
@@ -90,23 +94,97 @@ function change(rows: AccountOption[], add: boolean) {
 </template>
 
 <style scoped>
-.picker { min-width: 0; }
-.selection-header { flex-wrap: wrap; gap: 6px 12px; }
-.actions, .pagination { gap: 6px; font-size: 13px; }
-.actions .choice { padding: 5px 2px; gap: 4px; }
-button, .pagination select { min-height: 31px; padding: 5px 8px; }
-.filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
-.filters input { flex: 2 1 220px; }
-.filters select { flex: 1 1 150px; max-width: 100%; text-overflow: ellipsis; }
-.filters :is(input,select):enabled:hover:not(:focus) { outline: 2px solid var(--primary); outline-offset: 2px; }
-.account-list { grid-template-columns: repeat(auto-fill, minmax(min(100%, 245px), 1fr)); gap: 4px; padding: 6px; max-height: 280px; }
-.option { align-items: flex-start; min-width: 0; gap: 7px; line-height: 1.4; }
+.picker {
+  min-width: 0;
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 11px;
+  background: var(--surface-sunken);
+}
+.selection-header {
+  margin: 0 0 10px;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.picker-title { gap: 8px; }
+.picker-title > strong { font-size: 14px; font-weight: 650; }
+.global-actions { gap: 6px; }
+.view-toggle {
+  padding: 4px 8px;
+  gap: 6px;
+  font-size: 12.5px;
+  background: var(--surface);
+  border-radius: 7px;
+}
+.view-toggle:has(:checked) { background: var(--tint); color: var(--primary); }
+.clear-all { color: var(--muted); }
+.clear-all:hover:not(:disabled) { color: var(--danger); background: var(--danger-bg); }
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.filters input, .filters select { background: var(--surface); }
+.filters input { flex: 2 1 200px; }
+.filters select { flex: 1 1 150px; max-width: 100%; }
+.batch-bar {
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: var(--surface);
+}
+.scope-count { font-weight: 550; }
+.batch-buttons { gap: 6px; }
+.actions button, .pagination button, .pagination select {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+}
+.batch-select:not(:disabled) {
+  background: var(--tint);
+  color: var(--primary);
+  font-weight: 550;
+}
+.batch-select:not(:disabled):hover {
+  background: var(--tint-strong);
+  color: var(--primary);
+}
+.account-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  gap: 6px;
+  padding: 2px;
+  max-height: 292px;
+}
+.option {
+  align-items: flex-start;
+  min-width: 0;
+  gap: 8px;
+  padding: 9px 10px;
+  line-height: 1.4;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px transparent;
+}
 .option input { margin: 2px 0 0; }
 .option:has(:enabled) { cursor: pointer; }
-.option:has(:disabled):not(.chosen) { background: transparent; cursor: not-allowed; }
-.option.chosen { background: var(--tint); }
-.option.chosen:has(:enabled):hover { background: color-mix(in srgb, var(--primary) 10%, var(--tint)); }
+.option:has(:enabled):hover { background: var(--surface-subtle); box-shadow: inset 0 0 0 1px var(--border); }
+.option:has(:disabled):not(.chosen) { background: color-mix(in srgb, var(--surface) 60%, transparent); opacity: 0.72; cursor: not-allowed; }
+.option.chosen {
+  background: var(--tint);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--primary) 34%, transparent);
+}
+.option.chosen:has(:enabled):hover {
+  background: color-mix(in srgb, var(--primary) 8%, var(--tint));
+}
 .details { min-width: 0; }
-.reason { color: var(--warning); }
-.pagination { justify-content: center; margin-top: 8px; }
+.reason { color: var(--warning); font-weight: 500; }
+.pagination { justify-content: center; margin-top: 10px; gap: 6px; font-size: 13px; }
+.pagination select { background-color: var(--surface); }
+@media (max-width: 560px) {
+  .picker { padding: 10px; }
+  .batch-bar { padding: 7px; }
+  .batch-buttons { width: 100%; justify-content: flex-start; }
+}
 </style>

@@ -1,3 +1,6 @@
+//! 管理后台探针的任务范围、空闲唤醒、预约、确认复测与停用审计
+mod groups;
+
 use crate::{
     accounts,
     app::{App, RunRequest},
@@ -110,6 +113,10 @@ pub struct Settings {
     #[serde(default)]
     pub client_key_id: Option<String>,
     pub account_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_account_ids: Vec<String>,
     #[serde(default)]
     pub quiet_hours: Option<QuietHours>,
     #[serde(default = "default_daily_max")]
@@ -130,6 +137,8 @@ impl Default for Settings {
             model: String::new(),
             client_key_id: None,
             account_ids: vec![],
+            group_ids: vec![],
+            excluded_account_ids: vec![],
             quiet_hours: None,
             daily_max: default_daily_max(),
             degradation_policy: DegradationPolicy::default(),
@@ -170,14 +179,27 @@ impl Settings {
         {
             return Err("启用监控须选择客户端Key".into());
         }
-        if self.account_ids.len() > 50 || (self.scheduled && self.account_ids.is_empty()) {
-            return Err("启用监控须选择1至50个账号".into());
+        if self.scheduled && self.group_ids.is_empty() && self.account_ids.is_empty() {
+            return Err("启用监控须选择账号或分组".into());
         }
-        let ids: BTreeSet<_> = self.account_ids.iter().collect();
-        if ids.len() != self.account_ids.len()
-            || ids.iter().any(|id| id.is_empty() || id.len() > 128)
-        {
-            return Err("监控账号无效或重复".into());
+        if self.group_ids.is_empty() && !self.excluded_account_ids.is_empty() {
+            return Err("仅分组监控可排除账号".into());
+        }
+        for (label, ids) in [
+            ("监控账号", &self.account_ids),
+            ("监控分组", &self.group_ids),
+            ("排除账号", &self.excluded_account_ids),
+        ] {
+            if ids.len() > 50 {
+                return Err(format!("{label}不能超过50个"));
+            }
+            if ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+                || ids.iter().any(|id| {
+                    id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+                })
+            {
+                return Err(format!("{label}无效或重复"));
+            }
         }
         Ok(())
     }
@@ -241,6 +263,8 @@ pub struct AccountState {
     pub idle_deferred_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub idle_backoff_level: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    wake_pending: bool,
 }
 impl AccountState {
     fn today(&self, now: u64) -> u64 {
@@ -261,6 +285,13 @@ impl AccountState {
     fn reset_idle_backoff(&mut self) {
         self.idle_deferred_since_ms = None;
         self.idle_backoff_level = 0;
+        self.wake_pending = false;
+    }
+    fn request_wake(&mut self, now: u64) {
+        self.reset_idle_backoff();
+        // 同账号多个任务或并发槽已满时，保留本次唤醒，不再被下一轮空闲判定推迟
+        self.wake_pending = true;
+        self.next_due_ms = now;
     }
     fn reset_confirmation(&mut self) {
         self.streak = 0;
@@ -287,6 +318,8 @@ pub struct State {
     pub accounts: BTreeMap<String, AccountState>,
     pub last_tick_ms: Option<u64>,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_error: Option<String>,
     pub paused: bool,
     pub control_revision: u64,
 }
@@ -374,6 +407,33 @@ async fn account_has_requests(
     Some(!page.items.is_empty())
 }
 impl Registry {
+    fn request_wake(&mut self, id: &str, completed: u64, now: u64) -> bool {
+        let mut changed = false;
+        for task in &mut self.tasks {
+            let state = &mut task.state;
+            if !state.settings.scheduled
+                || !state.settings.idle_backoff
+                || state.paused
+                || state.group_error.is_some()
+                || !state.settings.account_ids.iter().any(|item| item == id)
+            {
+                continue;
+            }
+            if let Some(status) = state.accounts.get_mut(id)
+                && !status.paused
+                && status.active.is_none()
+                && status.confirm_due_ms.is_none()
+                && status
+                    .idle_deferred_since_ms
+                    .is_some_and(|since| completed >= since)
+                && state.settings.release(now, status) == now
+            {
+                status.request_wake(now);
+                changed = true;
+            }
+        }
+        changed
+    }
     fn validate_capacity(&self) -> Result<(), String> {
         let accounts: usize = self
             .tasks
@@ -402,12 +462,69 @@ impl Registry {
 pub struct RunContext {
     pub task_id: String,
     pub generation: String,
+    dynamic: bool,
+    pub awakened: bool,
 }
 #[derive(Default)]
 pub struct Monitor {
     lock: Mutex<()>,
+    // 仅用于过滤无关完成通知，实际预约始终重读持久状态；冷启动前未知
+    idle_accounts: std::sync::RwLock<Option<BTreeSet<String>>>,
 }
 impl Monitor {
+    fn index_idle(&self, registry: &Registry) {
+        let ids = registry
+            .tasks
+            .iter()
+            .map(|t| &t.state)
+            .filter(|s| {
+                s.settings.scheduled
+                    && s.settings.idle_backoff
+                    && !s.paused
+                    && s.group_error.is_none()
+            })
+            .flat_map(|s| {
+                s.settings.account_ids.iter().filter(|id| {
+                    s.accounts
+                        .get(*id)
+                        .is_some_and(|a| !a.paused && a.idle_deferred_since_ms.is_some())
+                })
+            })
+            .cloned()
+            .collect();
+        *self
+            .idle_accounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ids);
+    }
+    async fn persist(
+        &self,
+        host: &HostClient,
+        registry: &Registry,
+        version: Option<u64>,
+    ) -> Result<(), String> {
+        store::put(host, "monitor", registry, version).await?;
+        self.index_idle(registry);
+        Ok(())
+    }
+    pub async fn wake(
+        &self,
+        app: &App,
+        host: &HostClient,
+        id: &str,
+        completed: u64,
+    ) -> Result<(), String> {
+        if self
+            .idle_accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(id))
+        {
+            return Ok(());
+        }
+        self.schedule(app, host, Some((id, completed))).await
+    }
     async fn load(&self, host: &HostClient) -> Result<(Registry, Option<u64>), String> {
         let (value, version) = store::get::<Value>(host, "monitor").await?;
         if value.is_null() {
@@ -445,7 +562,7 @@ impl Monitor {
             }],
             control_revision: 0,
         };
-        store::put(host, "monitor", &registry, version).await?;
+        self.persist(host, &registry, version).await?;
         store::get(host, "monitor").await
     }
     fn task_snapshot(task: &Task, now: u64) -> Value {
@@ -478,6 +595,10 @@ impl Monitor {
                 .is_some_and(|q| q.release(now) > now)
             {
                 "不测试时段".into()
+            } else if state.group_error.is_some() {
+                "分组同步异常".into()
+            } else if status.wake_pending {
+                "等待唤醒探针".into()
             } else if status.confirm_due_ms.is_some() {
                 "等待确认复测".into()
             } else if state.settings.idle_backoff && status.idle_level() > 0 {
@@ -487,6 +608,7 @@ impl Monitor {
             };
             let due = status.confirm_due_ms.unwrap_or(status.next_due_ms).max(now);
             let next = (state.settings.scheduled
+                && state.group_error.is_none()
                 && !state.paused
                 && !status.paused
                 && status.active.is_none()
@@ -525,8 +647,13 @@ impl Monitor {
             json!({"tasks":tasks,"version":version,"control_revision":registry.control_revision,"defaults":Settings::default(),"total_runs":total,"daily_runs":today,"timezone":"Asia/Shanghai","now_ms":now}),
         )
     }
-    pub async fn save(&self, host: &HostClient, request: Save) -> Result<Value, String> {
+    pub async fn save(&self, host: &HostClient, mut request: Save) -> Result<Value, String> {
         request.settings.validate()?;
+        let dynamic = !request.settings.group_ids.is_empty();
+        if dynamic {
+            // 客户端看到的只是上次同步快照，不能作为动态任务执行范围
+            request.settings.account_ids.clear();
+        }
         if request.settings.scheduled {
             let scope = crate::key_scope::Scope::load(
                 host,
@@ -538,7 +665,21 @@ impl Monitor {
                 &request.settings.model,
             )
             .await?;
+            if dynamic {
+                let groups = accounts::groups(host).await?;
+                if request
+                    .settings
+                    .group_ids
+                    .iter()
+                    .any(|id| !groups.iter().any(|g| g.enabled && &g.id == id))
+                {
+                    return Err("所选分组已停用或不存在，请重新选择".into());
+                }
+            }
             let info_map = accounts::list(host).await?;
+            if dynamic {
+                request.settings.account_ids = request.settings.resolve_members(&info_map)?;
+            }
             for id in &request.settings.account_ids {
                 let info = info_map
                     .get(id)
@@ -600,6 +741,7 @@ impl Monitor {
         task.name = request.name.trim().into();
         state.probe_version = 2;
         state.settings = request.settings;
+        state.group_error = None;
         state.generation = uuid::Uuid::new_v4().to_string();
         state.last_error = None;
         state.control_revision = state.control_revision.saturating_add(1);
@@ -620,7 +762,7 @@ impl Monitor {
         {
             return Err(error);
         }
-        store::put(host, "monitor", &registry, version).await?;
+        self.persist(host, &registry, version).await?;
         drop(_guard);
         self.snapshot(host).await
     }
@@ -656,7 +798,7 @@ impl Monitor {
         }
         registry.tasks.remove(index);
         registry.control_revision = registry.control_revision.saturating_add(1);
-        store::put(host, "monitor", &registry, version).await?;
+        self.persist(host, &registry, version).await?;
         drop(_guard);
         self.snapshot(host).await
     }
@@ -713,7 +855,7 @@ impl Monitor {
         if !request.paused {
             registry.validate_capacity()?;
         }
-        store::put(host, "monitor", &registry, version).await?;
+        self.persist(host, &registry, version).await?;
         drop(_guard);
         self.snapshot(host).await
     }
@@ -722,6 +864,7 @@ impl Monitor {
         host: &HostClient,
         request: &RunRequest,
         context: &RunContext,
+        identity: &accounts::AccountInfo,
     ) -> Result<bool, String> {
         let _guard = self.lock.lock().await;
         let (mut registry, version) = self.load(host).await?;
@@ -730,7 +873,13 @@ impl Monitor {
         };
         let state = &mut task.state;
         let now = now_ms();
-        if state.generation != context.generation || !state.settings.scheduled || state.paused {
+        if state.generation != context.generation
+            || !state.settings.scheduled
+            || state.paused
+            || state.group_error.is_some()
+            || !state.settings.account_ids.contains(&request.account_id)
+            || (context.dynamic && !state.settings.matches_member(identity))
+        {
             return Ok(false);
         }
         let Some(status) = state.accounts.get_mut(&request.account_id) else {
@@ -751,7 +900,7 @@ impl Monitor {
         status.count(now);
         status.active.as_mut().unwrap().counted = true;
         status.last_status = "running".into();
-        store::put(host, "monitor", &registry, version).await?;
+        self.persist(host, &registry, version).await?;
         Ok(true)
     }
     pub async fn observe(
@@ -760,6 +909,12 @@ impl Monitor {
         record: &mut Record,
         context: &RunContext,
     ) -> Result<(), String> {
+        // 探针可能持续数分钟，停用或续接确认链前重新核对成员资格
+        let latest = if context.dynamic && record.status == "degraded" {
+            Some(accounts::get(host, &record.account_id).await)
+        } else {
+            None
+        };
         let _guard = self.lock.lock().await;
         let (mut registry, version) = self.load(host).await?;
         let unresolved_action = registry.tasks.iter().any(|task| {
@@ -787,7 +942,15 @@ impl Monitor {
         status.last_record_id = record.id.clone();
         status.last_checked_ms = Some(now);
         status.last_status = record.status.clone();
+        let still_member = latest
+            .is_none_or(|result| result.is_ok_and(|info| state.settings.matches_member(&info)));
+        if !still_member && state.generation == context.generation {
+            state.last_error = Some("无法确认账号仍在监控分组，未继续复测或停用".into());
+        }
         let valid = active.valid
+            && still_member
+            && state.group_error.is_none()
+            && state.settings.account_ids.contains(&record.account_id)
             && state.generation == context.generation
             && state.settings.scheduled
             && !state.paused
@@ -835,7 +998,7 @@ impl Monitor {
             record.metrics["monitor"]["detail"] =
                 json!("同账号已有未确认停用动作，未重复提交，请核对原任务审计");
         }
-        store::put(host, "monitor", &registry, version).await?;
+        self.persist(host, &registry, version).await?;
         if !should_disable {
             return Ok(());
         }
@@ -864,69 +1027,104 @@ impl Monitor {
             }
             record.metrics["monitor"] = json!({"task_id":context.task_id,"task_name":task_name,"streak":status.streak,"threshold":threshold,"confirmation":active.confirmation,"policy":policy,"action":status.action,"detail":status.action_detail});
         }
-        store::put(host, "monitor", &registry, version).await
+        self.persist(host, &registry, version).await
     }
     pub async fn tick(&self, app: &App, host: &HostClient) -> Result<(), String> {
+        self.schedule(app, host, None).await
+    }
+    async fn schedule(
+        &self,
+        app: &App,
+        host: &HostClient,
+        event: Option<(&str, u64)>,
+    ) -> Result<(), String> {
         let mut due_results: BTreeMap<(String, String, String), Option<bool>> = BTreeMap::new();
         let mut deferred_results: BTreeMap<(String, String, String, u64), Option<bool>> =
             BTreeMap::new();
         let mut did_usage_phase = false;
+        let mut usage_end = 0;
+        let mut directory = None;
         let job = loop {
             let _guard = self.lock.lock().await;
             let (mut registry, version) = self.load(host).await?;
             let now = now_ms();
-            let mut restored: BTreeSet<(String, String)> = BTreeSet::new();
-            for task in &mut registry.tasks {
-                let state = &mut task.state;
-                state.last_tick_ms = Some(now);
-                for (id, status) in &mut state.accounts {
-                    if status.active.as_ref().is_some_and(|run| {
-                        now.saturating_sub(run.started_ms) >= store::PENDING_PROTECTION_MS
-                    }) {
-                        status.active = None;
-                        status.reset_confirmation();
-                        status.last_status = "interrupted".into();
-                    }
-                    if status.confirm_due_ms.is_some_and(|due| {
-                        due <= now
-                            && (state.settings.release(now, status) > now
-                                || !state.settings.confirmation_current(
-                                    due,
-                                    status.next_due_ms,
-                                    now,
+            if let Some((id, completed)) = event {
+                self.index_idle(&registry);
+                if !registry.request_wake(id, completed, now) {
+                    return Ok(());
+                }
+            } else if !did_usage_phase
+                && registry.tasks.iter().any(|t| {
+                    t.state.settings.scheduled
+                        && !t.state.paused
+                        && !t.state.settings.group_ids.is_empty()
+                })
+            {
+                // 整轮只读取一次目录，不在请求期间占用状态锁
+                let Some((revision, result)) = directory.take() else {
+                    drop(_guard);
+                    let result = tokio::time::timeout(Duration::from_secs(8), accounts::list(host))
+                        .await
+                        .unwrap_or_else(|_| Err("账号目录读取超时".into()));
+                    directory = Some((registry.control_revision, result));
+                    continue;
+                };
+                if revision != registry.control_revision {
+                    return Ok(());
+                }
+                registry.sync_groups(result.as_ref(), now);
+            }
+            if event.is_none() {
+                for task in &mut registry.tasks {
+                    let state = &mut task.state;
+                    state.last_tick_ms = Some(now);
+                    for (id, status) in &mut state.accounts {
+                        if status.active.as_ref().is_some_and(|run| {
+                            now.saturating_sub(run.started_ms) >= store::PENDING_PROTECTION_MS
+                        }) {
+                            status.active = None;
+                            status.reset_confirmation();
+                            status.last_status = "interrupted".into();
+                        }
+                        if status.confirm_due_ms.is_some_and(|due| {
+                            due <= now
+                                && (state.settings.release(now, status) > now
+                                    || !state.settings.confirmation_current(
+                                        due,
+                                        status.next_due_ms,
+                                        now,
+                                    ))
+                        }) {
+                            status.reset_confirmation();
+                        }
+                        // 延长等待期间出现新请求记录时，恢复常规间隔并允许本轮立即执行。
+                        if !state.settings.idle_backoff {
+                            status.reset_idle_backoff();
+                        } else if did_usage_phase
+                            && state.settings.scheduled
+                            && !state.paused
+                            && !status.paused
+                            && status.active.is_none()
+                            && status.confirm_due_ms.is_none()
+                            && let Some(deferred_at) = status.idle_deferred_since_ms
+                            && status.next_due_ms > now
+                            && deferred_results
+                                .get(&(
+                                    task.id.clone(),
+                                    state.generation.clone(),
+                                    id.clone(),
+                                    deferred_at,
                                 ))
-                    }) {
-                        status.reset_confirmation();
-                    }
-                    // 延长等待期间出现新请求记录时，恢复常规间隔并允许本轮立即执行。
-                    if !state.settings.idle_backoff {
-                        status.reset_idle_backoff();
-                    } else if did_usage_phase
-                        && state.settings.scheduled
-                        && !state.paused
-                        && !status.paused
-                        && status.active.is_none()
-                        && status.confirm_due_ms.is_none()
-                        && let Some(deferred_at) = status.idle_deferred_since_ms
-                        && status.next_due_ms > now
-                        && deferred_results
-                            .get(&(
-                                task.id.clone(),
-                                state.generation.clone(),
-                                id.clone(),
-                                deferred_at,
-                            ))
-                            .copied()
-                            .flatten()
-                            == Some(true)
-                    {
-                        status.reset_idle_backoff();
-                        status.next_due_ms = deferred_at.min(now);
-                        restored.insert((task.id.clone(), id.clone()));
+                                .copied()
+                                .flatten()
+                                == Some(true)
+                        {
+                            status.request_wake(now);
+                        }
                     }
                 }
             }
-            // 跨任务共享账号互斥；未结束预约在重启后同样阻止其他任务重叠发送。
+            // 跨任务共享账号互斥，未结束预约在重启后同样阻止其他任务重叠发送
             let active: BTreeSet<_> = registry
                 .tasks
                 .iter()
@@ -938,14 +1136,16 @@ impl Monitor {
             let mut deferred = Vec::new();
             for (index, task) in registry.tasks.iter().enumerate() {
                 let state = &task.state;
-                if !state.settings.scheduled || state.paused {
+                if !state.settings.scheduled || state.paused || state.group_error.is_some() {
                     continue;
                 }
                 for id in &state.settings.account_ids {
                     let Some(status) = state.accounts.get(id) else {
                         continue;
                     };
-                    if status.paused
+                    if event.is_some_and(|(target, _)| target != id || !status.wake_pending)
+                        || status.paused
+                        || app.slots_full()
                         || active.contains(id)
                         || app.account_busy(id)
                         || state.settings.release(now, status) != now
@@ -968,13 +1168,17 @@ impl Monitor {
                     }
                 }
             }
-            due.sort();
-            if !did_usage_phase {
+            due.sort_by_key(|(at, index, id)| {
+                let status = &registry.tasks[*index].state.accounts[id];
+                (status.confirm_due_ms.is_none() && !status.wake_pending, *at)
+            });
+            if event.is_none() && !did_usage_phase {
                 let mut due_plan = Vec::new();
                 for &(_, index, ref id) in &due {
                     let task = &registry.tasks[index];
                     let status = &task.state.accounts[id];
                     if task.state.settings.idle_backoff
+                        && !status.wake_pending
                         && status.confirm_due_ms.is_none()
                         && status.idle_level() < MAX_IDLE_BACKOFF_STEPS
                     {
@@ -992,9 +1196,17 @@ impl Monitor {
                 }
                 deferred.sort();
                 if !due_plan.is_empty() || !deferred.is_empty() {
-                    // 释放状态锁后再查宿主请求记录，避免阻塞并发管理接口。
+                    // 查询后会重新读取状态，先提交动态范围，避免取回离组账号的旧预约
+                    if registry
+                        .tasks
+                        .iter()
+                        .any(|task| !task.state.settings.group_ids.is_empty())
+                    {
+                        self.persist(host, &registry, version).await?;
+                    }
                     drop(_guard);
                     let end = now_ms();
+                    usage_end = end;
                     let deadline = Instant::now() + USAGE_CHECK_STAGE_BUDGET;
                     let mut cache: BTreeMap<(String, u64), Option<bool>> = BTreeMap::new();
                     let mut remaining = MAX_USAGE_CHECKS_PER_TICK;
@@ -1043,7 +1255,7 @@ impl Monitor {
                 if status.confirm_due_ms.is_none()
                     && state.settings.idle_backoff
                     && level < MAX_IDLE_BACKOFF_STEPS
-                    && !restored.contains(&(task.id.clone(), id.clone()))
+                    && !status.wake_pending
                     && due_results
                         .get(&(task.id.clone(), state.generation.clone(), id.clone()))
                         .copied()
@@ -1052,7 +1264,8 @@ impl Monitor {
                 {
                     // 最近周期内无请求，本轮不发探针、不计次数，逐级翻倍（2倍/4倍/8倍），最多翻倍3次。
                     let delay = interval.saturating_mul(1u64 << level);
-                    status.idle_deferred_since_ms = Some(now);
+                    // 查询期间完成的请求也应被下一轮补查覆盖
+                    status.idle_deferred_since_ms = Some(usage_end);
                     status.idle_backoff_level = level + 1;
                     status.next_due_ms = now.saturating_add(delay);
                     continue;
@@ -1061,7 +1274,7 @@ impl Monitor {
                 break;
             }
             let Some((index, id)) = selected else {
-                store::put(host, "monitor", &registry, version).await?;
+                self.persist(host, &registry, version).await?;
                 return Ok(());
             };
             let task = &mut registry.tasks[index];
@@ -1069,6 +1282,7 @@ impl Monitor {
             let status = state.accounts.get_mut(&id).unwrap();
             let request_id = uuid::Uuid::new_v4().to_string();
             let confirmation = status.confirm_due_ms.take().is_some();
+            let awakened = status.wake_pending;
             status.reset_idle_backoff();
             status.active = Some(ActiveRun {
                 id: request_id.clone(),
@@ -1082,6 +1296,8 @@ impl Monitor {
             let context = RunContext {
                 task_id: task.id.clone(),
                 generation: state.generation.clone(),
+                dynamic: !state.settings.group_ids.is_empty(),
+                awakened,
             };
             let job = (
                 id,
@@ -1090,7 +1306,7 @@ impl Monitor {
                 context,
                 state.settings.client_key_id.clone(),
             );
-            store::put(host, "monitor", &registry, version).await?;
+            self.persist(host, &registry, version).await?;
             break job;
         };
         let request = RunRequest {
@@ -1117,7 +1333,7 @@ impl Monitor {
                     status.last_status = "skipped".into();
                     status.last_checked_ms = Some(now_ms());
                     state.last_error = Some(bounded_error(error));
-                    store::put(host, "monitor", &registry, version).await?;
+                    self.persist(host, &registry, version).await?;
                 }
             }
         }

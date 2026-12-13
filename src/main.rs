@@ -1,3 +1,4 @@
+//! 注册插件管理、维护和请求完成事件入口，所有宿主回调均绑定当前父调用
 mod accounts;
 mod app;
 mod key_scope;
@@ -18,9 +19,13 @@ use std::sync::Arc;
 
 fn call_budgets() -> CallBudgets {
     // 后台探针最多180秒，额外30秒供准入、状态回写与停用确认使用。
-    [(Stage::Management, 120_000), (Stage::Maintenance, 210_000)]
-        .into_iter()
-        .collect()
+    [
+        (Stage::Management, 120_000),
+        (Stage::Maintenance, 210_000),
+        (Stage::Observation, 210_000),
+    ]
+    .into_iter()
+    .collect()
 }
 
 fn registration() -> ManagementRegistration {
@@ -33,6 +38,7 @@ fn registration() -> ManagementRegistration {
             ("POST", "questions"),
             ("POST", "run"),
             ("GET", "monitor"),
+            ("GET", "monitor/groups"),
             ("POST", "monitor"),
             ("POST", "monitor/control"),
             ("POST", "monitor/delete"),
@@ -76,7 +82,30 @@ fn registration() -> ManagementRegistration {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Arc::new(app::App::default());
     let maintenance = app.clone();
+    let observer = app.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../plugin.json"))?
+        .on(methods::OBSERVE, move |call| {
+            let app = observer.clone();
+            async move {
+                // 只消费实际账号的终态通知，不解析 WebSocket 帧，也不参与用户请求选号
+                if let gateway_plugin_sdk::call::observation::Event::RequestCompleted(event) =
+                    call.request
+                    && let Some(id) = event.account_id.as_deref()
+                    && event.terminal.send_state != gateway_plugin_sdk::SendState::NotSent
+                {
+                    app.monitor
+                        .wake(&app, &call.host, id, event.completed_at_ms)
+                        .await
+                        .map_err(|error| {
+                            gateway_plugin_sdk::PluginFault::new(
+                                gateway_plugin_sdk::ErrorCode::Fault,
+                                error,
+                            )
+                        })?;
+                }
+                Ok(TypedReply::new(Empty {}))
+            }
+        })?
         .on(methods::RECONCILE, move |call| {
             let app = maintenance.clone();
             async move {
@@ -133,6 +162,7 @@ mod tests {
         assert_eq!(
             manifest.contributes.keys().copied().collect::<Vec<_>>(),
             vec![
+                gateway_plugin_sdk::Capability::Observer,
                 gateway_plugin_sdk::Capability::Management,
                 gateway_plugin_sdk::Capability::Maintenance
             ]
@@ -149,6 +179,10 @@ mod tests {
         let resolved = gateway_plugin_sdk::ResolvedCallBudgets::resolve(&declarations).unwrap();
         assert_eq!(resolved.budget(Stage::Management).as_millis(), 120_000);
         assert_eq!(resolved.budget(Stage::Maintenance).as_millis(), 210_000);
+        assert_eq!(
+            resolved.budget(Stage::Observation),
+            resolved.budget(Stage::Maintenance)
+        );
         assert_eq!(
             resolved.source(Stage::Management),
             gateway_plugin_sdk::CallBudgetSource::Plugin
@@ -187,6 +221,10 @@ mod tests {
         let builder = PluginBuilder::from_json(include_bytes!("../plugin.json")).unwrap();
         assert!(
             builder
+                .on(methods::OBSERVE, |_| async {
+                    Ok(TypedReply::new(Empty {}))
+                })
+                .unwrap()
                 .on(methods::RECONCILE, |_| async {
                     Ok(TypedReply::new(Empty {}))
                 })
