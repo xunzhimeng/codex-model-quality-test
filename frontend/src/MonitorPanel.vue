@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { request, type Account, type AccountGroup, type Key, type TestRecord } from './api'
-import { resultView } from './result'
-import { useModels } from './models'
-import { matchesAccount } from './directory'
+import { isQuotaFailure, resultView } from './result'
+import { defaultKey, useModels } from './models'
+import { groupMembers, groupsFor, inGroup, matchesAccount } from './directory'
+import GroupTags from './GroupTags.vue'
+import { showDialog } from './dialog'
 import AccountIdentity from './AccountIdentity.vue'
 import AccountPicker from './AccountPicker.vue'
 interface Settings { scheduled: boolean; auto_disable: boolean; interval_minutes: number; model: string; client_key_id: string | null; account_ids: string[]; group_ids?: string[]; excluded_account_ids?: string[]; daily_max: number; quiet_hours: { start: string; end: string } | null; degradation_policy: 'confirm' | 'immediate'; confirmation_delay_seconds: number; idle_backoff: boolean }
-interface Status { next_due_ms: number; streak: number; last_status: string; last_checked_ms: number | null; action: string; action_detail: string; paused: boolean; total_runs: number; daily_runs: number; confirm_due_ms: number | null; idle_deferred_since_ms?: number | null; idle_backoff_level?: number; last_result?: TestRecord | null }
+interface Status { next_due_ms: number; streak: number; last_status: string; last_checked_ms: number | null; action: string; action_detail: string; paused: boolean; total_runs: number; daily_runs: number; confirm_due_ms: number | null; idle_deferred_since_ms?: number | null; idle_backoff_level?: number; quota_wait?: { since_ms: number } | null; last_result?: TestRecord | null }
 interface State { generation: string; settings: Settings; accounts: Record<string, Status>; last_tick_ms: number | null; last_error: string | null; group_error?: string | null; paused: boolean; control_revision: number }
 interface Task { id: string; name: string; state: State; availability: Record<string, { status: string; next_allowed_ms: number | null }>; total_runs: number; daily_runs: number }
 interface Snapshot { tasks: Task[]; defaults: Settings; total_runs: number; daily_runs: number; timezone: string; now_ms: number; control_revision: number }
-const props = defineProps<{ accounts: Account[]; keys: Key[] }>()
+const props = defineProps<{ accounts: Account[]; keys: Key[]; catalogLoading: boolean }>()
 const snapshot = ref<Snapshot | null>(null), busy = ref(false), error = ref(''), notice = ref('')
 const dialog = ref<HTMLDialogElement | null>(null), refreshButton = ref<HTMLButtonElement | null>(null), editorOpen = ref(false), editingId = ref<string | null>(null), editGeneration = ref<string | null>(null)
 const deleteDialog = ref<HTMLDialogElement | null>(null), deleteOpen = ref(false), deletingTask = ref<Task | null>(null), deleteError = ref('')
@@ -29,6 +31,55 @@ let previousFocus: HTMLElement | null = null
 const quietEnabled = computed({ get: () => !!settings.value?.quiet_hours, set: enabled => { if (settings.value) settings.value.quiet_hours = enabled ? { start: '23:00', end: '07:00' } : null } })
 const { models, modelsLoading, modelsError, loadModels } = useModels(() => settings.value?.client_key_id || null, computed({ get: () => settings.value?.model || '', set: value => { if (settings.value) settings.value.model = value } }))
 const accountsById = computed(() => new Map(props.accounts.map(account => [account.id, account])))
+const groupedView = ref(true)
+const directoryGroups = computed(() => new Map(groupsFor(props.accounts).map(group => [group.id, group])))
+const missingGroupIds = computed<string[]>(previous => {
+  const ids = snapshot.value?.tasks.flatMap(task => task.state.settings.group_ids || []) || []
+  const missing = [...new Set(ids)].filter(id => !directoryGroups.value.has(id)).sort()
+  // 暂停、继续等操作也会返回任务快照，名称范围不变时无需再次补查
+  return previous && previous.length === missing.length && previous.every((id, i) => id === missing[i]) ? previous : missing
+})
+const nameRefresh = ref(0)
+// 空组不在账号目录中，名称补查独立于编辑弹窗的最新可选范围，不阻塞任务操作
+const extraGroups = ref(new Map<string, AccountGroup>())
+const nameError = ref('')
+watch([missingGroupIds, nameRefresh], async ([ids], _, onCleanup) => {
+  nameError.value = ''
+  if (!ids.length) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const result = await request<{ groups: AccountGroup[] }>('monitor/groups')
+    if (!stale) extraGroups.value = new Map(result.groups.map(group => [group.id, group]))
+  } catch (e) {
+    if (!stale) { extraGroups.value.clear(); nameError.value = (e as Error).message }
+  }
+})
+function groupName(id: string) {
+  const group = directoryGroups.value.get(id) || extraGroups.value.get(id)
+  return group ? group.name + (group.enabled ? '' : '（已停用）') : id
+}
+const taskGroup = ref(''), memberGroup = ref('')
+const taskFilters = computed(() => {
+  const ids = new Set<string>()
+  let ungrouped = false
+  for (const { state: { settings } } of snapshot.value?.tasks || []) {
+    if (settings.group_ids?.length) {
+      for (const id of settings.group_ids) ids.add(id)
+    } else {
+      for (const id of settings.account_ids) {
+        const account = accountsById.value.get(id)
+        if (account && !account.groups.length) ungrouped = true
+        for (const group of account?.groups || []) ids.add(group.id)
+      }
+    }
+  }
+  const groups = [...ids].map(id => directoryGroups.value.get(id) || extraGroups.value.get(id) || { id, name: id, enabled: true })
+  return { groups: groups.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')), ungrouped }
+})
+watch(taskFilters, ({ groups, ungrouped }) => {
+  if (taskGroup.value === 'ungrouped' ? !ungrouped : !groups.some(g => g.id === taskGroup.value)) taskGroup.value = ''
+})
 const statusCounts = computed(() => {
   const tasks = snapshot.value?.tasks || []
   const counts = { 全部: tasks.length, 运行中: 0, 已暂停: 0, 未启用: 0, 同步异常: 0 }
@@ -39,13 +90,17 @@ const visibleTasks = computed(() => {
   const query = search.value.trim().toLowerCase()
   return (snapshot.value?.tasks || []).filter(task => {
     if (selectedStatus.value !== '全部' && selectedStatus.value !== taskStatus(task)) return false
-    const { model, account_ids } = task.state.settings
+    const { model, account_ids, group_ids } = task.state.settings
+    const group = taskGroup.value
+    if (group && !(group_ids?.length ? group_ids.includes(group) : account_ids.some(id => inGroup(accountsById.value.get(id), group)))) return false
     if (!query || `${task.name} ${model}`.toLowerCase().includes(query)) return true
+    if (group_ids?.some(id => (!group || id === group) && groupName(id).toLowerCase().includes(query))) return true
     return account_ids.some(id => {
       const account = accountsById.value.get(id)
+      if (!inGroup(account, group)) return false
       return account ? matchesAccount(account, query) : id.toLowerCase().includes(query)
     })
-  })
+  }).map(task => ({ task, sections: accountSections(task) }))
 })
 const editedTask = computed(() => snapshot.value?.tasks.find(task => task.id === editingId.value))
 const staleEditor = computed(() => editingId.value !== null && (!editedTask.value || editedTask.value.state.generation !== editGeneration.value))
@@ -97,11 +152,18 @@ const members = computed(() => {
   return ids
 })
 const previewCount = computed(() => [...members.value].filter(id => !excluded.value.has(id)).length)
+const memberGroups = computed(() => (groups.value || []).filter(group => activeGroups.value.has(group.id)))
+watch(memberGroups, items => {
+  if (!items.some(group => group.id === memberGroup.value)) memberGroup.value = ''
+})
 const exclusionOptions = computed(() => {
   // 离组、已停用或不再出现在目录的账号仍可取消排除
   const ids = new Set([...members.value, ...excluded.value])
   const query = memberSearch.value.trim().toLowerCase()
-  return [...ids].filter(id => matchesAccount(accountsById.value.get(id), query) || id.toLowerCase().includes(query))
+  return [...ids].filter(id => {
+    const account = accountsById.value.get(id)
+    return inGroup(account, memberGroup.value) && (matchesAccount(account, query) || id.toLowerCase().includes(query))
+  })
 })
 const groupIssue = computed(() => {
   if (!byGroup.value || !groups.value) return ''
@@ -113,13 +175,29 @@ const groupIssue = computed(() => {
 })
 const groupBlocked = computed(() => byGroup.value && (!groups.value || !!groupIssue.value))
 function time(value: number | null | undefined) { return value ? new Date(value).toLocaleString('zh-CN', { hour12: false, timeZone: snapshot.value?.timezone || 'Asia/Shanghai' }) : '—' }
-function accountRows(task: Task) {
-  return task.state.settings.account_ids.map(id => {
-    const status = task.state.accounts[id]
-    return { id, account: accountsById.value.get(id), status, record: status?.last_result, result: accountResult(status), availability: task.availability[id] }
-  })
+function accountResult(status?: Status) {
+  return resultView(status?.last_result || { status: status?.quota_wait ? 'quota_exhausted' : status?.last_status || '' })
 }
-function accountResult(status?: Status) { return resultView(status?.last_result || { status: status?.last_status || '' }) }
+function accountSections(task: Task) {
+  const { account_ids, group_ids } = task.state.settings
+  const group = taskGroup.value
+  const rows = [...new Set(account_ids)].filter(id => inGroup(accountsById.value.get(id), group)).map(id => {
+    const status = task.state.accounts[id], record = status?.last_result
+    const quota = !!status?.quota_wait || isQuotaFailure(record || { status: status?.last_status || '' })
+    const degraded = !quota && (record?.status || status?.last_status) === 'degraded'
+    return { id, account: accountsById.value.get(id), status, record, result: accountResult(status), availability: task.availability[id], degraded, quota }
+  })
+  if (!groupedView.value) return [{ id: 'accounts', name: '账号详情', rows, degraded: 0, quota: 0 }]
+  const buckets = groupMembers(rows, group_ids).filter(bucket => !group || group === 'ungrouped' || bucket.id === `group:${group}`)
+  if (!group_ids?.length) return buckets
+  // 动态任务只展示选定分组，已离组的上次同步成员仍可切至「按账号」操作
+  const remaining = new Map(group_ids.filter(id => !group || id === group).map(id => [`group:${id}`, id]))
+  const sections = buckets.filter(bucket => remaining.delete(bucket.id))
+  for (const [key, id] of remaining) {
+    sections.push({ id: key, name: groupName(id), rows: [], degraded: 0, quota: 0 })
+  }
+  return sections
+}
 function actionLabel(action: string) { return ({ pending: '停用待确认', disabled: '已自动停用', unconfirmed: '停用未确认' } as Record<string, string>)[action] || '—' }
 function taskStatus(task: Task) {
   if (!task.state.settings.scheduled) return '未启用'
@@ -137,13 +215,17 @@ function refreshAll() {
 async function load() {
   if (busy.value) return
   busy.value = true; error.value = ''; notice.value = ''
-  try { snapshot.value = await request<Snapshot>('monitor') }
+  try {
+    snapshot.value = await request<Snapshot>('monitor')
+    nameRefresh.value++
+  }
   catch (e) { error.value = failure(e) } finally { busy.value = false }
 }
 function adopt(task: Task | null) {
   if (!snapshot.value) return
   editingId.value = task?.id || null; editGeneration.value = task?.state.generation || null
   taskName.value = task?.name || ''; settings.value = copySettings(task?.state.settings || snapshot.value.defaults)
+  if (!task) settings.value.client_key_id = defaultKey(props.keys) ?? null
   editorError.value = ''
   void selectMode(!!settings.value.group_ids.length)
 }
@@ -152,8 +234,7 @@ async function openEditor(task: Task | null, event: Event) {
   previousFocus = event.currentTarget as HTMLElement
   adopt(task); editorOpen.value = true
   await nextTick()
-  dialog.value?.showModal()
-  dialog.value?.querySelector<HTMLInputElement>('input[aria-label="任务名称"]')?.focus()
+  showDialog(dialog.value)
   void loadModels()
 }
 function restoreFocus() {
@@ -177,7 +258,7 @@ async function reloadTask() {
     const task = snapshot.value.tasks.find(item => item.id === editingId.value)
     if (editingId.value !== null && !task) { editorError.value = '任务已不存在，请关闭后刷新列表'; return }
     adopt(task || null)
-    await loadModels()
+    await loadModels(true)
   } catch (e) { editorError.value = failure(e) } finally { busy.value = false }
 }
 async function save() {
@@ -205,8 +286,7 @@ async function openDelete(task: Task, event: Event) {
   // 固定用户确认时看到的版本，刷新或其他页面变更后由后端拒绝陈旧删除。
   deletingTask.value = task; deleteError.value = ''; deleteOpen.value = true
   await nextTick()
-  deleteDialog.value?.showModal()
-  deleteDialog.value?.querySelector<HTMLButtonElement>('button')?.focus()
+  showDialog(deleteDialog.value)
 }
 async function deleteClosed() {
   deleteOpen.value = false; deletingTask.value = null
@@ -254,7 +334,7 @@ onMounted(load)
           <button :disabled="busy || !snapshot?.tasks.length" @click="control(true)">暂停全部</button>
           <button :disabled="busy || !snapshot?.tasks.length" @click="control(false)">继续全部</button>
         </div>
-        <button class="primary" :disabled="busy || !snapshot || snapshot.tasks.length >= 10" @click="openEditor(null, $event)">创建任务</button>
+        <button class="primary" :disabled="busy || catalogLoading || !snapshot || snapshot.tasks.length >= 10" @click="openEditor(null, $event)">创建任务</button>
       </div>
     </div>
     <div v-if="error" role="alert" class="alert error">{{ error }}</div>
@@ -268,10 +348,16 @@ onMounted(load)
             :class="{ active: selectedStatus === status, 'is-alert': status === '同步异常' }"
             :aria-pressed="selectedStatus === status" @click="selectedStatus = status">{{ status }} {{ statusCounts[status] }}</button>
         </div>
+        <div class="segments view-switch" role="group" aria-label="监控展示方式">
+          <button type="button" :class="{ active: groupedView }" :aria-pressed="groupedView" @click="groupedView = true">按分组</button>
+          <button type="button" :class="{ active: !groupedView }" :aria-pressed="!groupedView" @click="groupedView = false">按账号</button>
+        </div>
         <input v-model="search" type="search" aria-label="搜索任务、模型、账号或分组" placeholder="搜索任务、模型、账号或分组">
       </div>
-      <p v-if="!visibleTasks.length" class="empty">暂无匹配的任务 <button class="text-button" @click="search = ''; selectedStatus = '全部'">清除筛选</button></p>
-      <article v-for="task in visibleTasks" :key="task.id" class="monitor-task">
+      <GroupTags v-if="taskFilters.groups.length || taskFilters.ungrouped" v-model="taskGroup" :groups="taskFilters.groups" :ungrouped="taskFilters.ungrouped" />
+      <p v-if="nameError" role="alert" class="alert warning">部分分组名称加载失败，暂用 ID 显示：{{ nameError }}</p>
+      <p v-if="!visibleTasks.length" class="empty">暂无匹配的任务 <button class="text-button" @click="search = ''; taskGroup = ''; selectedStatus = '全部'">清除筛选</button></p>
+      <article v-for="{ task, sections } in visibleTasks" :key="task.id" class="monitor-task">
         <div class="section-head task-head">
           <div class="inline task-title-group">
             <strong>{{ task.name }}</strong>
@@ -280,7 +366,7 @@ onMounted(load)
           </div>
           <div class="inline task-actions">
             <div class="inline task-ops">
-              <button :disabled="busy" :aria-label="'编辑任务 ' + task.name" @click="openEditor(task, $event)">编辑</button>
+              <button :disabled="busy || catalogLoading" :aria-label="'编辑任务 ' + task.name" @click="openEditor(task, $event)">编辑</button>
               <button :disabled="busy || !task.state.settings.scheduled" :aria-label="(task.state.paused ? '继续任务 ' : '暂停任务 ') + task.name" @click="control(!task.state.paused, task)">{{ task.state.paused ? '继续' : '暂停' }}</button>
               <button :disabled="busy" :aria-label="(task.state.settings.scheduled ? '关闭任务 ' : '启用任务 ') + task.name" @click="toggleScheduled(task)">{{ task.state.settings.scheduled ? '关闭任务' : '启用任务' }}</button>
             </div>
@@ -289,6 +375,7 @@ onMounted(load)
         </div>
         <div class="inline muted task-info num">
           <span class="task-model">{{ task.state.settings.model || '未选模型' }}</span>
+          <span v-if="task.state.settings.group_ids?.length">按分组 · {{ task.state.settings.group_ids.length }} 个分组 · 上次同步 {{ task.state.settings.account_ids.length }} 个账号</span>
           <span>每 {{ task.state.settings.interval_minutes }} 分钟{{ task.state.settings.idle_backoff ? `（空闲最高 ${task.state.settings.interval_minutes * 8} 分钟）` : '' }}</span>
           <span>日限 {{ task.state.settings.daily_max }} 次/账号</span>
           <span>累计 {{ task.total_runs }} / 今日 {{ task.daily_runs }}</span>
@@ -296,14 +383,17 @@ onMounted(load)
         </div>
         <div v-if="task.state.group_error" role="alert" class="alert warning">{{ task.state.group_error }}</div>
         <div v-if="task.state.last_error && task.state.last_error !== task.state.group_error" role="alert" class="alert warning">{{ task.state.last_error }}</div>
-        <details open>
-          <summary v-if="task.state.settings.group_ids?.length" class="group-summary">
-            <svg class="inline-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75" /></svg>
-            按分组 · {{ task.state.settings.group_ids.length }} 个分组 · 上次同步 {{ task.state.settings.account_ids.length }} 个账号
+        <p v-if="!sections.length" class="muted">尚未配置监控账号</p>
+        <details v-for="section in sections" :key="section.id" open>
+          <summary v-if="groupedView" class="group-summary">
+            <span class="group-name">{{ section.name }}</span>
+            <span>{{ section.rows.length }} 个账号</span>
+            <span :class="{ 'degraded-count': section.degraded }">疑似降级 {{ section.degraded }}</span>
+            <span :class="{ 'quota-count': section.quota }">额度不足 {{ section.quota }}</span>
           </summary>
-          <summary v-else>账号详情（{{ task.state.settings.account_ids.length }}）</summary>
-          <ul v-if="task.state.settings.account_ids.length" class="monitor-accounts">
-            <li v-for="{ id, account, status, availability, record, result } in accountRows(task)" :key="id">
+          <summary v-else>账号详情（{{ section.rows.length }}）</summary>
+          <ul v-if="section.rows.length" class="monitor-accounts" :class="{ grouped: groupedView }">
+            <li v-for="{ id, account, status, availability, record, result } in section.rows" :key="id">
               <div class="identity">
                 <AccountIdentity :account="account" :fallback="id" />
                 <small class="num">累计 {{ status?.total_runs || 0 }} / 今日 {{ status?.daily_runs || 0 }}</small>
@@ -331,7 +421,7 @@ onMounted(load)
                 @click="control(!status?.paused, task, id)">{{ status?.paused ? '继续' : '暂停' }}</button>
             </li>
           </ul>
-          <p v-else class="empty">{{ task.state.settings.group_ids?.length ? '暂未同步到监控账号' : '尚未配置监控账号' }}</p>
+          <p v-else-if="!groupedView" class="muted">{{ task.state.settings.group_ids?.length ? '暂未同步到监控账号' : '尚未配置监控账号' }}</p>
         </details>
       </article>
     </div>
@@ -340,6 +430,7 @@ onMounted(load)
       <p>后台总预算180秒，每次最多60秒，含初次最多3次尝试并遵守Retry-After，整轮计1次，确认复测另计1次，仍受每日上限和禁测时段约束</p>
       <p>开启空闲延长后，无该账号请求时逐级翻倍（2/4/8倍，最多3次）且不计次，不影响确认复测</p>
       <p>空闲等待期间，原账号的新请求完成后触发探针并恢复原间隔，后台仍保留轮询</p>
+      <p>额度不足后，收到同账号成功请求或检测到新可用额度时优先复测，仍遵守等待时间和任务限制</p>
       <p>按分组监控时，后台维护会同步成员变化，排除账号不参与检测，实际成员超过 50 个时停止该任务检测</p>
       <p>暂停或保存会清空确认链，不撤回已发请求，继续后按间隔执行，关闭任务同时关闭自动停用</p>
       <p>仅疑似降级按策略停用，超时或错误不触发停用，停用影响宿主账号且不会自动恢复，未确认动作需在账号管理核对</p>
@@ -363,10 +454,10 @@ onMounted(load)
       <div class="editor-body">
         <fieldset :disabled="busy" class="editor-sections">
           <section class="editor-section">
-            <label>任务名称<input v-model="taskName" required aria-label="任务名称"></label>
+            <label>任务名称<input v-model="taskName" required autofocus aria-label="任务名称"></label>
             <div class="form-grid model-grid">
-              <label>监控客户端Key<select v-model="settings.client_key_id" aria-label="监控客户端Key" @change="loadModels"><option :value="null">请选择</option><option v-for="key in props.keys.filter(k => k.enabled || k.id === settings?.client_key_id)" :key="key.id" :value="key.id">{{ key.name || key.id }}{{ key.enabled ? '' : '（已停用）' }}</option></select></label>
-              <label>监控模型<select v-model="settings.model" aria-label="监控模型" :disabled="modelsLoading || !models.length"><option v-if="!models.length" :value="modelsError ? settings.model : ''">{{ modelsLoading ? '正在加载可见模型' : modelsError ? settings.model || '模型加载失败' : settings.client_key_id ? '暂无可见模型' : '请先选择Key' }}</option><option v-for="model in models" :key="model" :value="model">{{ model }}</option></select><small v-if="modelsError" role="alert">模型加载失败 {{ modelsError }} <button class="text-button" type="button" @click="loadModels">重试</button></small><small v-else-if="settings.client_key_id && !modelsLoading && !models.length">所选Key暂无可见模型，请在宿主检查模型范围</small></label>
+              <label>监控客户端Key<select v-model="settings.client_key_id" aria-label="监控客户端Key" @change="loadModels()"><option :value="null">请选择</option><option v-for="key in props.keys.filter(k => k.enabled || k.id === settings?.client_key_id)" :key="key.id" :value="key.id">{{ key.name || key.id }}{{ key.enabled ? '' : '（已停用）' }}</option></select></label>
+              <label>监控模型<select v-model="settings.model" aria-label="监控模型" :disabled="modelsLoading || !models.length"><option v-if="!models.length" :value="modelsError ? settings.model : ''">{{ modelsLoading ? '正在加载可见模型' : modelsError ? settings.model || '模型加载失败' : settings.client_key_id ? '暂无可见模型' : '请先选择Key' }}</option><option v-for="model in models" :key="model" :value="model">{{ model }}</option></select><small v-if="modelsError" role="alert">模型加载失败 {{ modelsError }} <button class="text-button" type="button" @click="loadModels(true)">重试</button></small><small v-else-if="settings.client_key_id && !modelsLoading && !models.length">所选Key暂无可见模型，请在宿主检查模型范围</small></label>
             </div>
           </section>
 
@@ -411,6 +502,7 @@ onMounted(load)
                   <summary>排除账号（可选，已排除 {{ excluded.size }} / {{ limit }}）</summary>
                   <div class="exclusion-body">
                     <input v-model="memberSearch" type="search" aria-label="搜索排除账号" placeholder="搜索别称、邮箱、分组或 ID" @keydown.enter.prevent>
+                    <GroupTags v-if="memberGroups.length" v-model="memberGroup" :groups="memberGroups" :ungrouped="false" />
                     <div class="question-list group-options">
                       <label v-for="id in exclusionOptions" :key="id" class="choice">
                         <input v-model="settings.excluded_account_ids" type="checkbox" :value="id" :disabled="!excluded.has(id) && excluded.size >= limit">
@@ -470,15 +562,15 @@ onMounted(load)
 
 <style scoped>
 .monitor, .dialog { min-width: 0; overflow-wrap: anywhere; border: 0; }
-.section-head, .runbar, .segments { flex-wrap: wrap; }
+.section-head, .runbar, .status-segments { flex-wrap: wrap; }
 .inline, .inline > *, .monitor-accounts li > * { min-width: 0; }
 .inline-icon { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .monitor-toolbar { gap: 6px; }
 .batch-controls { gap: 4px; padding-inline: 2px; }
 .monitor-summary { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; }
 .monitor-summary [role=status] { color: var(--primary); font-weight: 550; }
-.filters { justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--surface-sunken); }
-.filters input { flex: 1 1 220px; max-width: 320px; background: var(--surface); }
+.filters { gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--surface-sunken); }
+.filters input { flex: 1 1 220px; max-width: 360px; margin-left: auto; background: var(--surface); }
 .status-segments { background: var(--surface); }
 .status-segments button { font-variant-numeric: tabular-nums; }
 .status-segments .is-alert { color: var(--danger); }
@@ -514,24 +606,18 @@ onMounted(load)
   background: var(--border);
 }
 .task-delete:hover:not(:disabled) { background: var(--danger-bg); color: var(--danger); }
-.monitor-task button:not(.text-button), .segments button { padding: 5px 10px; font-size: 12.5px; min-height: 31px; }
+.monitor-task button:not(.text-button), .status-segments button, .scope-mode button { padding: 5px 10px; font-size: 12.5px; min-height: 31px; }
 .task-info { gap: 4px 14px; margin-bottom: 10px; }
 .task-model { color: var(--text); font-weight: 600; }
-.group-summary {
-  background: var(--tint);
-  color: var(--primary);
-  padding: 5px 10px;
-  margin-inline: 0;
-  border-radius: 7px;
-}
-.group-summary:hover { background: var(--tint-strong); }
-.monitor-accounts { list-style: none; padding: 0; margin: 10px 0 0; font-size: 13px; line-height: 1.45; }
+.monitor-task details + details { margin-top: 8px; }
+.monitor-accounts { list-style: none; padding: 0; margin: 5px 0 0; font-size: 13px; line-height: 1.4; }
 .monitor-accounts li {
   display: grid; align-items: center; gap: 8px 14px; padding: 10px 12px;
   grid-template-columns: minmax(0, 1.25fr) repeat(2, minmax(0, 1fr)) minmax(0, 0.78fr) auto;
   background: var(--surface); border-radius: 9px;
 }
-.monitor-accounts li + li { margin-top: 6px; }
+.monitor-accounts li + li { margin-top: 4px; }
+.monitor-accounts.grouped :deep(.identity-groups) { display: none; }
 .monitor-accounts li:has(.badge.degraded) { box-shadow: inset 3px 0 0 var(--warning); }
 .monitor-accounts li:has(.badge.failed) { box-shadow: inset 3px 0 0 var(--danger); }
 .monitor-accounts li:has(.badge.healthy) { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--primary) 50%, transparent); }
@@ -540,10 +626,10 @@ onMounted(load)
 .monitor-accounts .badge { max-width: 100%; white-space: normal; }
 .result-link { display: inline-flex; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px 4px; margin: -2px -4px; text-align: left; }
 .result-link:hover { text-decoration: underline; }
-.dialog { color: var(--text); width: calc(100% - 24px); max-height: 90dvh; }
+.dialog { color: var(--text); width: calc(100% - 24px); }
 .monitor-delete { max-width: 460px; }
 .monitor-delete p { margin: 0 0 10px; line-height: 1.6; }
-.monitor-editor { max-width: 920px; max-height: min(92dvh, 840px); padding: 0; overflow: hidden; }
+.monitor-editor { max-width: 1080px; max-height: min(calc(var(--visible-height) - 24px), 840px); padding: 0; overflow: hidden; }
 .monitor-editor form { display: flex; flex-direction: column; max-height: inherit; }
 .monitor-editor form > .section-head {
   position: static;
@@ -623,12 +709,19 @@ onMounted(load)
   background: var(--surface);
   gap: 8px 12px;
 }
-.editor-footer .error { flex-basis: 100%; max-height: 16dvh; overflow-y: auto; margin: 0; }
+.editor-footer .error { flex-basis: 100%; max-height: calc(var(--visible-height) * 0.16); overflow-y: auto; margin: 0; }
 .reload-btn { background: transparent; color: var(--muted); padding-inline: 8px; }
 .reload-btn:hover:not(:disabled) { background: var(--surface-alt); color: var(--text); }
 .footer-primary { margin-left: auto; gap: 8px; }
 .help p { margin: 0 0 8px; }
 .help p:last-child { margin-bottom: 0; }
+@media (min-width: 1024px) {
+  .editor-sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .editor-section:first-child, .scope-section { grid-column: 1 / -1; }
+  .editor-section:first-child { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; }
+  .editor-section .model-grid { margin-top: 0; }
+  .monitor-accounts li { padding-block: 8px; }
+}
 @media (max-width: 960px) {
   .monitor-accounts li { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
   .account-control { grid-column: 3; grid-row: 1; }
@@ -645,7 +738,7 @@ onMounted(load)
   .status-segments { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
   .filters input, .group-header input { max-width: 100%; width: 100%; }
   .scope-mode { width: 100%; }
-  .monitor-editor { width: calc(100% - 16px); max-width: calc(100% - 16px); max-height: 94dvh; }
+  .monitor-editor { width: calc(100% - 16px); max-width: calc(100% - 16px); max-height: calc(var(--visible-height) - 16px); }
   .monitor-editor form > .section-head { padding: 11px 14px 10px; }
   .monitor-editor form > .alert { margin: 8px 14px 0; }
   .editor-body { padding: 10px 14px 14px; }

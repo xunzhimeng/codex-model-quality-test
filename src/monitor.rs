@@ -1,5 +1,6 @@
 //! 管理后台探针的任务范围、空闲唤醒、预约、确认复测与停用审计
 mod groups;
+mod quota;
 
 use crate::{
     accounts,
@@ -265,6 +266,8 @@ pub struct AccountState {
     pub idle_backoff_level: u8,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     wake_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_wait: Option<quota::Wait>,
 }
 impl AccountState {
     fn today(&self, now: u64) -> u64 {
@@ -286,6 +289,12 @@ impl AccountState {
         self.idle_deferred_since_ms = None;
         self.idle_backoff_level = 0;
         self.wake_pending = false;
+    }
+    fn schedule_regular(&mut self, now: u64, interval_minutes: u32) {
+        // 同一检测目标保存、继续或重新入组时，保留额度重置时间和上游要求的最早复测时间
+        if self.quota_wait.is_none() {
+            self.next_due_ms = now + u64::from(interval_minutes) * MINUTE;
+        }
     }
     fn request_wake(&mut self, now: u64) {
         self.reset_idle_backoff();
@@ -407,12 +416,11 @@ async fn account_has_requests(
     Some(!page.items.is_empty())
 }
 impl Registry {
-    fn request_wake(&mut self, id: &str, completed: u64, now: u64) -> bool {
+    fn request_wake(&mut self, id: &str, completed: u64, succeeded: bool, now: u64) -> bool {
         let mut changed = false;
         for task in &mut self.tasks {
             let state = &mut task.state;
             if !state.settings.scheduled
-                || !state.settings.idle_backoff
                 || state.paused
                 || state.group_error.is_some()
                 || !state.settings.account_ids.iter().any(|item| item == id)
@@ -423,9 +431,15 @@ impl Registry {
                 && !status.paused
                 && status.active.is_none()
                 && status.confirm_due_ms.is_none()
-                && status
-                    .idle_deferred_since_ms
-                    .is_some_and(|since| completed >= since)
+                && !status.wake_pending
+                && (status
+                    .quota_wait
+                    .as_ref()
+                    .is_some_and(|w| succeeded && completed > w.since_ms && now >= w.not_before_ms)
+                    || (state.settings.idle_backoff
+                        && status
+                            .idle_deferred_since_ms
+                            .is_some_and(|since| completed >= since)))
                 && state.settings.release(now, status) == now
             {
                 status.request_wake(now);
@@ -464,36 +478,35 @@ pub struct RunContext {
     pub generation: String,
     dynamic: bool,
     pub awakened: bool,
+    pub quota_recheck: bool,
 }
 #[derive(Default)]
 pub struct Monitor {
     lock: Mutex<()>,
     // 仅用于过滤无关完成通知，实际预约始终重读持久状态；冷启动前未知
-    idle_accounts: std::sync::RwLock<Option<BTreeSet<String>>>,
+    wake_accounts: std::sync::RwLock<Option<BTreeSet<String>>>,
 }
 impl Monitor {
-    fn index_idle(&self, registry: &Registry) {
+    fn index_waiting(&self, registry: &Registry) {
         let ids = registry
             .tasks
             .iter()
             .map(|t| &t.state)
-            .filter(|s| {
-                s.settings.scheduled
-                    && s.settings.idle_backoff
-                    && !s.paused
-                    && s.group_error.is_none()
-            })
+            .filter(|s| s.settings.scheduled && !s.paused && s.group_error.is_none())
             .flat_map(|s| {
                 s.settings.account_ids.iter().filter(|id| {
-                    s.accounts
-                        .get(*id)
-                        .is_some_and(|a| !a.paused && a.idle_deferred_since_ms.is_some())
+                    s.accounts.get(*id).is_some_and(|a| {
+                        !a.paused
+                            && !a.wake_pending
+                            && (a.quota_wait.is_some()
+                                || (s.settings.idle_backoff && a.idle_deferred_since_ms.is_some()))
+                    })
                 })
             })
             .cloned()
             .collect();
         *self
-            .idle_accounts
+            .wake_accounts
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(ids);
     }
@@ -504,7 +517,7 @@ impl Monitor {
         version: Option<u64>,
     ) -> Result<(), String> {
         store::put(host, "monitor", registry, version).await?;
-        self.index_idle(registry);
+        self.index_waiting(registry);
         Ok(())
     }
     pub async fn wake(
@@ -513,9 +526,10 @@ impl Monitor {
         host: &HostClient,
         id: &str,
         completed: u64,
+        succeeded: bool,
     ) -> Result<(), String> {
         if self
-            .idle_accounts
+            .wake_accounts
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -523,7 +537,8 @@ impl Monitor {
         {
             return Ok(());
         }
-        self.schedule(app, host, Some((id, completed))).await
+        self.schedule(app, host, Some((id, completed, succeeded)))
+            .await
     }
     async fn load(&self, host: &HostClient) -> Result<(Registry, Option<u64>), String> {
         let (value, version) = store::get::<Value>(host, "monitor").await?;
@@ -597,6 +612,12 @@ impl Monitor {
                 "不测试时段".into()
             } else if state.group_error.is_some() {
                 "分组同步异常".into()
+            } else if status.quota_wait.is_some() {
+                if status.wake_pending {
+                    "等待额度复测".into()
+                } else {
+                    "等待额度恢复".into()
+                }
             } else if status.wake_pending {
                 "等待唤醒探针".into()
             } else if status.confirm_due_ms.is_some() {
@@ -740,6 +761,8 @@ impl Monitor {
         }
         task.name = request.name.trim().into();
         state.probe_version = 2;
+        let same_target = state.settings.client_key_id == request.settings.client_key_id
+            && state.settings.model == request.settings.model;
         state.settings = request.settings;
         state.group_error = None;
         state.generation = uuid::Uuid::new_v4().to_string();
@@ -749,10 +772,17 @@ impl Monitor {
         for status in state.accounts.values_mut() {
             status.reset_confirmation();
             status.reset_idle_backoff();
+            if !same_target {
+                status.quota_wait = None;
+            }
         }
+        let now = now_ms();
         for id in &state.settings.account_ids {
-            state.accounts.entry(id.clone()).or_default().next_due_ms =
-                now_ms() + u64::from(state.settings.interval_minutes) * MINUTE;
+            state
+                .accounts
+                .entry(id.clone())
+                .or_default()
+                .schedule_regular(now, state.settings.interval_minutes);
         }
         registry.control_revision = registry.control_revision.saturating_add(1);
         if let Err(error) = registry.validate_capacity()
@@ -844,8 +874,7 @@ impl Monitor {
                     status.reset_confirmation();
                     status.reset_idle_backoff();
                     if !request.paused {
-                        status.next_due_ms =
-                            now_ms() + u64::from(state.settings.interval_minutes) * MINUTE;
+                        status.schedule_regular(now_ms(), state.settings.interval_minutes);
                     }
                 }
             }
@@ -966,6 +995,7 @@ impl Monitor {
         let threshold = policy.threshold();
         let mut should_disable = false;
         if valid {
+            status.wait_for_quota(record, now);
             if status.action == "disabled" {
                 status.action.clear();
                 status.action_detail.clear();
@@ -1036,8 +1066,9 @@ impl Monitor {
         &self,
         app: &App,
         host: &HostClient,
-        event: Option<(&str, u64)>,
+        event: Option<(&str, u64, bool)>,
     ) -> Result<(), String> {
+        let mut quota_samples = BTreeMap::new();
         let mut due_results: BTreeMap<(String, String, String), Option<bool>> = BTreeMap::new();
         let mut deferred_results: BTreeMap<(String, String, String, u64), Option<bool>> =
             BTreeMap::new();
@@ -1048,9 +1079,9 @@ impl Monitor {
             let _guard = self.lock.lock().await;
             let (mut registry, version) = self.load(host).await?;
             let now = now_ms();
-            if let Some((id, completed)) = event {
-                self.index_idle(&registry);
-                if !registry.request_wake(id, completed, now) {
+            if let Some((id, completed, succeeded)) = event {
+                self.index_waiting(&registry);
+                if !registry.request_wake(id, completed, succeeded, now) {
                     return Ok(());
                 }
             } else if !did_usage_phase
@@ -1098,7 +1129,18 @@ impl Monitor {
                             status.reset_confirmation();
                         }
                         // 延长等待期间出现新请求记录时，恢复常规间隔并允许本轮立即执行。
-                        if !state.settings.idle_backoff {
+                        if status.quota_wait.is_some() {
+                            if did_usage_phase
+                                && !status.paused
+                                && !state.paused
+                                && state.settings.scheduled
+                                && state.group_error.is_none()
+                                && status.active.is_none()
+                                && state.settings.release(now, status) == now
+                            {
+                                status.check_quota(quota_samples.get(id), now);
+                            }
+                        } else if !state.settings.idle_backoff {
                             status.reset_idle_backoff();
                         } else if did_usage_phase
                             && state.settings.scheduled
@@ -1143,7 +1185,11 @@ impl Monitor {
                     let Some(status) = state.accounts.get(id) else {
                         continue;
                     };
-                    if event.is_some_and(|(target, _)| target != id || !status.wake_pending)
+                    if event.is_some_and(|(target, _, _)| target != id || !status.wake_pending)
+                        || status
+                            .quota_wait
+                            .as_ref()
+                            .is_some_and(|wait| now < wait.not_before_ms)
                         || status.paused
                         || app.slots_full()
                         || active.contains(id)
@@ -1170,7 +1216,17 @@ impl Monitor {
             }
             due.sort_by_key(|(at, index, id)| {
                 let status = &registry.tasks[*index].state.accounts[id];
-                (status.confirm_due_ms.is_none() && !status.wake_pending, *at)
+                // 确认复测有时效，恢复额度的复测先于普通空闲唤醒和巡检
+                let priority = if status.confirm_due_ms.is_some() {
+                    0
+                } else if status.quota_wait.is_some() {
+                    1
+                } else if status.wake_pending {
+                    2
+                } else {
+                    3
+                };
+                (priority, *at)
             });
             if event.is_none() && !did_usage_phase {
                 let mut due_plan = Vec::new();
@@ -1179,6 +1235,7 @@ impl Monitor {
                     let status = &task.state.accounts[id];
                     if task.state.settings.idle_backoff
                         && !status.wake_pending
+                        && status.quota_wait.is_none()
                         && status.confirm_due_ms.is_none()
                         && status.idle_level() < MAX_IDLE_BACKOFF_STEPS
                     {
@@ -1195,7 +1252,8 @@ impl Monitor {
                     }
                 }
                 deferred.sort();
-                if !due_plan.is_empty() || !deferred.is_empty() {
+                let quota_plan = registry.quota_plan(now);
+                if !quota_plan.is_empty() || !due_plan.is_empty() || !deferred.is_empty() {
                     // 查询后会重新读取状态，先提交动态范围，避免取回离组账号的旧预约
                     if registry
                         .tasks
@@ -1205,6 +1263,7 @@ impl Monitor {
                         self.persist(host, &registry, version).await?;
                     }
                     drop(_guard);
+                    quota_samples = quota::samples(host, quota_plan).await;
                     let end = now_ms();
                     usage_end = end;
                     let deadline = Instant::now() + USAGE_CHECK_STAGE_BUDGET;
@@ -1282,7 +1341,8 @@ impl Monitor {
             let status = state.accounts.get_mut(&id).unwrap();
             let request_id = uuid::Uuid::new_v4().to_string();
             let confirmation = status.confirm_due_ms.take().is_some();
-            let awakened = status.wake_pending;
+            let quota_recheck = status.quota_wait.take().is_some();
+            let awakened = status.wake_pending && !quota_recheck;
             status.reset_idle_backoff();
             status.active = Some(ActiveRun {
                 id: request_id.clone(),
@@ -1298,6 +1358,7 @@ impl Monitor {
                 generation: state.generation.clone(),
                 dynamic: !state.settings.group_ids.is_empty(),
                 awakened,
+                quota_recheck,
             };
             let job = (
                 id,

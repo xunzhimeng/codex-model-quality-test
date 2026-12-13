@@ -2,7 +2,9 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { request, type Account, type Catalog, type History, type HistoryDeleteResult, type Question, type TestRecord } from './api'
 import { csvCell, runAccountQueue } from './queue'
-import { useModels } from './models'
+import { defaultKey, useModels } from './models'
+import GroupTags from './GroupTags.vue'
+import { showDialog } from './dialog'
 import { resultView } from './result'
 import MonitorPanel from './MonitorPanel.vue'
 import ProbeDetails from './ProbeDetails.vue'
@@ -30,8 +32,8 @@ const mode = ref<'probe' | 'question'>('probe'), selectedAccounts = ref<string[]
 const key = ref(''), model = ref(''), effort = ref('medium'), concurrency = ref(2)
 const retestModel = ref('')
 const { models, modelsLoading, modelsError, loadModels: fetchModels } = useModels(() => key.value, model)
-async function loadModels() {
-  await fetchModels()
+async function loadModels(refresh = false) {
+  await fetchModels(refresh)
   // 原模型不在当前 Key 目录时留空，避免把其他模型的测试当作复测
   if (retestModel.value && !modelsLoading.value && !modelsError.value) {
     model.value = models.value.includes(retestModel.value) ? retestModel.value : ''
@@ -103,17 +105,30 @@ function adoptHistory(history: History) {
   historyError.value = ''
   if (!records.value.some(r => r.account_id === historyDeleteAccountId.value)) historyDeleteAccountId.value = ''
 }
+const historyLoading = ref(false)
+const pageLoading = computed(() => loading.value || (historyLoading.value && ['home', 'history', 'errors'].includes(tab.value)))
+let historyRequest = 0
 async function refreshHistory() {
-  try { adoptHistory(await request<History>('history')) }
-  catch (e) { historyError.value = `测试记录未刷新：${(e as Error).message}`; throw e }
+  const version = ++historyRequest
+  historyLoading.value = true
+  try {
+    const history = await request<History>('history')
+    if (version === historyRequest) adoptHistory(history)
+  } catch (e) {
+    if (version !== historyRequest) return
+    historyError.value = `测试记录未刷新：${(e as Error).message}`
+    return e as Error
+  } finally {
+    if (version === historyRequest) historyLoading.value = false
+  }
 }
 async function showDetail(record: TestRecord) {
   current.value = record
   await nextTick()
-  dialog.value?.showModal()
+  showDialog(dialog.value)
 }
 function openHistoryDelete() {
-  if (loading.value || running.value || historyError.value) return
+  if (pageLoading.value || running.value || historyError.value) return
   const account = historyAccountOptions.value.find(option => option.id === historyDeleteAccountId.value)
   if (!account) return
   historyDeleteTargetId.value = account.id
@@ -121,7 +136,7 @@ function openHistoryDelete() {
   historyDeleteExpectedVersion.value = historyVersion.value
   historyDeleteCount.value = account.count
   historyDeleteError.value = ''; historyDeleteStale.value = false; historyDeleteOpen.value = true
-  void nextTick(() => historyDeleteDialog.value?.showModal())
+  void nextTick(() => showDialog(historyDeleteDialog.value))
 }
 function closeHistoryDelete(force = false) {
   if (!force && (loading.value || running.value)) return
@@ -147,7 +162,8 @@ async function deleteHistory() {
     if (failure.status === 409) {
       historyDeleteStale.value = true
       historyDeleteAccountId.value = ''
-      try { await refreshHistory() } catch (refreshError) { historyDeleteError.value = `历史已变化，刷新失败：${(refreshError as Error).message}`; return }
+      const refreshError = await refreshHistory()
+      if (refreshError) { historyDeleteError.value = `历史已变化，刷新失败：${refreshError.message}`; return }
       historyDeleteError.value = '历史记录已变化，已刷新列表，请关闭后重新选择并确认清除'
     } else historyDeleteError.value = failure.message
   } finally { loading.value = false }
@@ -170,27 +186,34 @@ async function refreshCatalog() {
   reconcileSelection()
   const ids = data.questions.map(q => q.id)
   selectedQuestions.value = firstLoad ? ids : selectedQuestions.value.filter(id => ids.includes(id))
-  if (!data.keys.some(k => k.id === key.value && k.enabled)) key.value = data.keys.find(k => k.enabled)?.id || ''
+  if (!data.keys.some(k => k.id === key.value && k.enabled)) {
+    key.value = defaultKey(data.keys) || data.keys.find(k => k.enabled)?.id || ''
+  }
   if (groupId.value && groupId.value !== 'ungrouped' && !groups.value.some(g => g.id === groupId.value)) groupId.value = ''
 }
 async function reload() {
   if (loading.value || running.value || bankSaving.value) return
   error.value = ''; loading.value = true
+  // 账号和 Key 就绪即可使用测试表单，历史记录不阻塞模型目录
+  if (tab.value !== 'monitor' && tab.value !== 'bank') void refreshHistory()
   try {
-    const [directoryResult] = await Promise.allSettled([refreshCatalog(), refreshHistory()])
-    if (directoryResult.status === 'rejected') error.value = `账号目录未刷新：${directoryResult.reason.message}`
-    else if (tab.value === 'new') await loadModels()
-  } finally { loading.value = false }
+    await refreshCatalog()
+    if (tab.value === 'home' || tab.value === 'new') void loadModels(true)
+  } catch (e) { error.value = `账号目录未刷新：${(e as Error).message}` }
+  finally { loading.value = false }
 }
 function navigate(next: Tab) {
   if (running.value || bankSaving.value || tab.value === next) return
   notice.value = ''; tab.value = next
-  if (loading.value) return
-  if (next !== 'bank' && next !== 'new') void reload()
-  else if (next === 'new') void loadModels()
+  if (!catalog.value.version && !loading.value) { void reload(); return }
+  if (next === 'new') {
+    if (!loading.value) void loadModels()
+  } else if (next !== 'bank' && next !== 'monitor' && !historyLoading.value) {
+    void refreshHistory()
+  }
 }
 function prepareProbe(id: string, requestedModel?: string) {
-  if (loading.value) return
+  if (loading.value && id) return
   mode.value = 'probe'
   retestModel.value = requestedModel || ''
   if (requestedModel) model.value = requestedModel
@@ -211,6 +234,8 @@ async function run() {
   const settings = { mode: mode.value, model: model.value.trim(), effort: mode.value === 'probe' ? 'default' : effort.value, client_key_id: key.value }
   batchId.value = crypto.randomUUID(); const id = batchId.value; total.value = accounts.length * tasks.length; completed.value = 0
   let interruptedAccounts = 0
+  // 开始前发出的历史读取不能覆盖本批次已返回的结果
+  historyRequest++; historyLoading.value = false
   running.value = true; stopping.value = false
   try {
     await runAccountQueue(accounts, tasks, Math.max(1, Math.min(4, concurrency.value)), async (account: Account, question: string | null) => {
@@ -266,15 +291,15 @@ onMounted(reload)
           <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="path" /></svg>{{ title }}
         </button>
       </nav>
-      <button v-if="tab !== 'monitor'" class="refresh" :class="{ 'is-loading': loading }" :aria-label="loading ? '正在加载' : '刷新'" title="刷新" :disabled="loading || running || bankSaving" @click="reload">
-        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 4v6h-6 M21 10a9 9 0 1 0-1 7" /></svg>{{ loading ? '正在加载' : '刷新' }}
+      <button v-if="tab !== 'monitor'" class="refresh" :class="{ 'is-loading': pageLoading }" :aria-label="pageLoading ? '正在加载' : '刷新'" title="刷新" :disabled="pageLoading || running || bankSaving" @click="reload">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 4v6h-6 M21 10a9 9 0 1 0-1 7" /></svg>{{ pageLoading ? '正在加载' : '刷新' }}
       </button>
     </div>
     <div v-if="error" class="alert error" role="alert">{{ error }}</div>
     <div v-if="historyError && tab !== 'monitor' && tab !== 'bank'" class="alert error" role="alert">{{ historyError }}</div>
     <div v-if="notice && tab !== 'monitor'" class="alert success" role="status">{{ notice }}</div>
-    <QualityView v-if="tab === 'home' || tab === 'errors'" :key="tab" :page="tab" :accounts="catalog.accounts" :records="records" :loading="loading" @detail="showDetail" @probe="prepareProbe" @monitor="navigate('monitor')" />
-    <MonitorPanel v-else-if="tab === 'monitor'" :accounts="catalog.accounts" :keys="catalog.keys" @refresh="reload" @detail="showDetail" />
+    <QualityView v-if="tab === 'home' || tab === 'errors'" :key="tab" :page="tab" :accounts="catalog.accounts" :records="records" :loading="pageLoading" @detail="showDetail" @probe="prepareProbe" @monitor="navigate('monitor')" />
+    <MonitorPanel v-else-if="tab === 'monitor'" :accounts="catalog.accounts" :keys="catalog.keys" :catalog-loading="loading" @refresh="reload" @detail="showDetail" />
     <section v-else-if="tab === 'bank'" class="panel">
       <div class="section-head">
         <strong>自定义题库</strong>
@@ -302,13 +327,13 @@ onMounted(reload)
       </div>
       <fieldset :disabled="running || loading">
         <div class="form-grid run-settings">
-          <label>客户端 Key<select v-model="key" aria-label="客户端Key" @change="loadModels"><option value="">请选择</option><option v-for="k in catalog.keys.filter(k => k.enabled)" :key="k.id" :value="k.id">{{ k.name || k.id }}</option></select></label>
+          <label>客户端 Key<select v-model="key" aria-label="客户端Key" @change="loadModels()"><option value="">请选择</option><option v-for="k in catalog.keys.filter(k => k.enabled)" :key="k.id" :value="k.id">{{ k.name || k.id }}</option></select></label>
           <label>模型<select v-model="model" aria-label="模型" :disabled="modelsLoading || !models.length" @change="retestModel = ''">
             <option v-if="retestModel && !model && models.length" value="" disabled>请选择模型</option>
             <option v-if="!models.length" :value="modelsError ? model : ''">{{ modelsLoading ? '加载中' : modelsError ? '加载失败' : key ? '暂无可见模型' : '请先选择 Key' }}</option>
             <option v-for="name in models" :key="name" :value="name">{{ name }}</option></select>
             <small v-if="retestModel && !model && !modelsLoading && !modelsError" role="alert">当前 Key 看不到 {{ retestModel }}，请切换 Key 或另选模型</small>
-            <small v-if="modelsError" role="alert">{{ modelsError }} <button class="text-button" type="button" @click="loadModels">重试</button></small>
+            <small v-if="modelsError" role="alert">{{ modelsError }} <button class="text-button" type="button" @click="loadModels(true)">重试</button></small>
           </label>
           <label v-if="mode === 'question'">思考强度<select v-model="effort"><option value="default">默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="max">最高</option></select></label>
           <label>并行账号数<select v-model="concurrency"><option v-for="n in 4" :key="n" :value="n">{{ n }}</option></select></label>
@@ -341,6 +366,7 @@ onMounted(reload)
           <select v-model="groupId" aria-label="记录分组"><option value="">全部分组</option><option value="ungrouped">未分组</option><option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option></select>
           <select v-model="recordMode" aria-label="记录类型"><option value="">全部类型</option><option value="probe">探针测试</option><option value="question">题目测试</option></select>
         </div>
+        <GroupTags v-model="groupId" :groups="groups" />
         <p class="muted">最多保留100条，容量不足时移出最早的已完成记录{{ evicted ? `，累计移出 ${evicted} 条` : '' }}</p>
       </template>
       <details v-if="comparison.length" class="comparison">
@@ -370,15 +396,15 @@ onMounted(reload)
         <div class="muted record-time">{{ time(r.started_at_ms) }}<small>{{ seconds(r.latency_ms) }}</small></div>
         <button class="text-button" @click="showDetail(r)">详情</button>
       </div>
-      <p v-if="!displayedRecords.length" class="empty">{{ loading ? '正在加载' : records.length && tab === 'history' ? '没有匹配的测试记录' : '暂无测试结果' }}</p>
+      <p v-if="!displayedRecords.length" class="empty">{{ pageLoading ? '正在加载' : records.length && tab === 'history' ? '没有匹配的测试记录' : '暂无测试结果' }}</p>
       <div v-if="pageCount > 1" class="inline pages"><button :disabled="page === 1" @click="page--">上一页</button>{{ page }} / {{ pageCount }}<button :disabled="page === pageCount" @click="page++">下一页</button></div>
       <div v-if="tab === 'history' && records.length" class="runbar danger-zone">
         <strong>按账号清除历史</strong>
         <div class="inline">
-          <select v-model="historyDeleteAccountId" aria-label="选择要清除历史的账号" :disabled="loading || running || !historyAccountOptions.length">
+          <select v-model="historyDeleteAccountId" aria-label="选择要清除历史的账号" :disabled="pageLoading || running || !historyAccountOptions.length">
             <option value="">请选择账号</option><option v-for="option in historyAccountOptions" :key="option.id" :value="option.id">{{ option.name }} · {{ directory.get(option.id)?.email || option.id }} · {{ option.count }} 条</option>
           </select>
-          <button class="danger" :disabled="loading || running || !!historyError || !historyDeleteAccountId" @click="openHistoryDelete">清除历史</button>
+          <button class="danger" :disabled="pageLoading || running || !!historyError || !historyDeleteAccountId" @click="openHistoryDelete">清除历史</button>
         </div>
       </div>
     </section>

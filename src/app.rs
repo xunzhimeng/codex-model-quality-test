@@ -7,9 +7,9 @@ use crate::{
 use gateway_plugin_sdk::{
     call::{
         host::{
-            AuthGetRequest, AuthListRequest, AuthListResult, AuthRuntimeAccount, KeyListRequest,
-            KeyListResult, ModelEventBatch, ModelExecuteRequest, ModelListRequest, ModelListResult,
-            ModelOperation,
+            AuthGetRequest, AuthListRequest, AuthListResult, AuthRuntimeAccount, ClientKey,
+            KeyListRequest, KeyListResult, ModelEventBatch, ModelExecuteRequest, ModelListRequest,
+            ModelListResult, ModelOperation,
         },
         management::{ManagementRequest, ManagementResponse},
         model::{CanonicalEvent, ExecutionEvent, FinishReason, Usage},
@@ -156,6 +156,52 @@ fn decode<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, String> {
     serde_json::from_slice(payload).map_err(|_| "请求字段或JSON格式无效".into())
 }
 
+async fn runtime_accounts(host: &HostClient) -> Result<Vec<AuthRuntimeAccount>, String> {
+    let mut accounts = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page: AuthListResult = payload_call(
+            host,
+            "host.auth.list",
+            &AuthListRequest {
+                provider_id: None,
+                cursor,
+                limit: 100,
+            },
+        )
+        .await?;
+        accounts.extend(page.accounts);
+        cursor = page.next_cursor;
+        if accounts.len() > 5000 || (accounts.len() == 5000 && cursor.is_some()) {
+            return Err("账号超过5000个，当前页面不支持该规模".into());
+        }
+        if cursor.is_none() {
+            return Ok(accounts);
+        }
+    }
+}
+
+async fn client_keys(host: &HostClient) -> Result<Vec<ClientKey>, String> {
+    let mut keys = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page: KeyListResult = metadata_call(
+            host,
+            "host.keys.list",
+            &KeyListRequest { cursor, limit: 100 },
+        )
+        .await?;
+        keys.extend(page.keys);
+        cursor = page.next_cursor;
+        if keys.len() > 5000 || (keys.len() == 5000 && cursor.is_some()) {
+            return Err("Key超过5000个，当前页面不支持该规模".into());
+        }
+        if cursor.is_none() {
+            return Ok(keys);
+        }
+    }
+}
+
 impl App {
     fn lock_account(&self, id: &str) -> Result<AccountGuard, String> {
         let mut accounts = self.accounts.lock().map_err(|_| "账号测试锁不可用")?;
@@ -179,61 +225,31 @@ impl App {
         let host = &call.host;
         match (call.request.method.as_str(), call.request.path.as_str()) {
             ("GET", "catalog") => {
-                let info = accounts::list(host).await?;
+                // 独立目录并行读取，各自按游标翻页，所有回调仍由同一次管理请求持有
+                let (info, runtime, keys, custom) = tokio::join!(
+                    accounts::list(host),
+                    runtime_accounts(host),
+                    client_keys(host),
+                    store::get::<CustomBank>(host, "bank"),
+                );
+                let info = info?;
                 let mut accounts = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page: AuthListResult = payload_call(
-                        host,
-                        "host.auth.list",
-                        &AuthListRequest {
-                            provider_id: None,
-                            cursor,
-                            limit: 100,
-                        },
-                    )
-                    .await?;
-                    for a in page.accounts {
-                        let identity = info.get(&a.account_id).ok_or("账号目录已变化，请刷新")?;
-                        accounts.push(json!({
-                            "id": a.account_id,
-                            "name": accounts::label(&a, identity),
-                            "email": identity.email.as_ref().or(a.email.as_ref()),
-                            "groups": identity.groups,
-                            "provider": a.provider_id,
-                            "authentication_kind": a.authentication_kind,
-                            "enabled": a.enabled,
-                            "probe_supported": probe::eligibility(&a).is_ok(),
-                            "proxy_configured": identity.proxy_endpoint.as_ref().is_some_and(|s| !s.is_empty())
-                        }));
-                    }
-                    cursor = page.next_cursor;
-                    if cursor.is_none() {
-                        break;
-                    }
-                    if accounts.len() >= 5000 {
-                        return Err("账号超过5000个，当前页面不支持该规模".into());
-                    }
+                for a in runtime? {
+                    let identity = info.get(&a.account_id).ok_or("账号目录已变化，请刷新")?;
+                    accounts.push(json!({
+                        "id": a.account_id,
+                        "name": accounts::label(&a, identity),
+                        "email": identity.email.as_ref().or(a.email.as_ref()),
+                        "groups": identity.groups,
+                        "provider": a.provider_id,
+                        "authentication_kind": a.authentication_kind,
+                        "enabled": a.enabled,
+                        "probe_supported": probe::eligibility(&a).is_ok(),
+                        "proxy_configured": identity.proxy_endpoint.as_ref().is_some_and(|s| !s.is_empty())
+                    }));
                 }
-                let mut keys = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page: KeyListResult = metadata_call(
-                        host,
-                        "host.keys.list",
-                        &KeyListRequest { cursor, limit: 100 },
-                    )
-                    .await?;
-                    keys.extend(page.keys);
-                    cursor = page.next_cursor;
-                    if cursor.is_none() {
-                        break;
-                    }
-                    if keys.len() >= 5000 {
-                        return Err("Key超过5000个，当前页面不支持该规模".into());
-                    }
-                }
-                let (custom, version) = store::get::<CustomBank>(host, "bank").await?;
+                let keys = keys?;
+                let (custom, version) = custom?;
                 let mut bank = questions::builtins();
                 bank.extend(custom.questions);
                 json_response(
@@ -482,7 +498,12 @@ impl App {
         }
         record.metrics["client_key_id"] = json!(request.client_key_id);
         record.metrics["source"] = json!(if scheduled { "scheduled" } else { "manual" });
-        if monitor_generation.as_ref().is_some_and(|ctx| ctx.awakened) {
+        if monitor_generation
+            .as_ref()
+            .is_some_and(|ctx| ctx.quota_recheck)
+        {
+            record.metrics["quota_recheck"] = json!(true);
+        } else if monitor_generation.as_ref().is_some_and(|ctx| ctx.awakened) {
             record.metrics["idle_wakeup"] = json!(true);
         }
         // 先检查结果容量，不在监控停用的宿主回调期间持有历史锁。

@@ -77,6 +77,8 @@ class Host:
         self.usage_records=[]
         self.usage_error=False
         self.usage_queries=[]
+        self.quota_error=False
+        self.quota_details={'observed_at_ms':None,'limit_reached':False,'windows':[],'credits':None}
         self.account_exists=True
         self.process = subprocess.Popen([str(ROOT/'target/debug'/('model-quality-test.exe' if os.name=='nt' else 'model-quality-test'))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,env={**os.environ,'SSL_CERT_FILE':str(self.proxy.ca_path)})
         self.messages = queue.Queue()
@@ -194,6 +196,12 @@ class Host:
                     return
                 payload=dump(account)
             else:raise AssertionError('unexpected credential read '+method)
+        elif method=='host.data.quota.details':
+            assert params=={} and json.loads(body)=={'account_id':'fixture-account'}
+            if self.quota_error:
+                self.write({'type':'error','id':msg['id'],'error':{'code':'rejected','message':'quota unavailable','send_state':'not_sent'}})
+                return
+            payload=dump({'schema_version':1,'account_id':'fixture-account',**self.quota_details})
         elif method=='host.data.keys.get':
             assert params=={} and json.loads(body)=={'client_key_id':'fixture-key'}
             payload=dump({'schema_version':1,'client_key_id':'fixture-key','enabled':self.key_enabled,'group_ids':self.key_groups})
@@ -296,12 +304,18 @@ class Host:
 
         else: raise AssertionError('unexpected callback '+method)
         self.write({'type':'result','id':msg['id'],'result':result},payload)
-    def completed(self, request_id, account_id='fixture-account', completed_at_ms=None):
+    def set_quota(self, observed_at_ms, used_percent=30, limit_reached=False):
+        window={'key':'primary','group':'primary','label':'5h','limit_id':None,'limit_name':None,
+                'role':'primary','window_seconds':18000,'used_percent':used_percent,'reset_at_ms':None,
+                'limit_reached':limit_reached}
+        self.quota_details.update(observed_at_ms=observed_at_ms,limit_reached=limit_reached,windows=[window])
+    def completed(self, request_id, account_id='fixture-account', completed_at_ms=None, *, outcome='succeeded'):
         data={'event_id':request_id+':terminal','request_id':request_id,'config_revision':1,
               'operation':'generate','provider':'openai','account_id':account_id,
               'client_key_id':'fixture-key','upstream_model':'fixture-model',
               'completed_at_ms':int(time.time()*1000) if completed_at_ms is None else completed_at_ms,
-              'terminal':{'outcome':'succeeded','send_state':'sent','attempt_count':1,'client_status_code':200},'usage':{}}
+              'terminal':{'outcome':outcome,'send_state':'sent','attempt_count':1,
+                          'client_status_code':200 if outcome=='succeeded' else 503},'usage':{}}
         return self.call('observer.observe',stage='observation',params={'event':'request_completed','data':data})
     def call(self, method, path=None, body=None, stage='management', *, params=None):
         if path is not None:
@@ -1144,6 +1158,24 @@ class Integration(unittest.TestCase):
         record=self.run_request('fixture-name-1','probe')[1]['record'];self.assertEqual(record['account_name'],'账号别称')
         self.host.account_notes=None
         self.assertEqual(self.host.call('GET','catalog')[1]['accounts'][0]['name'],'fixture@example.test')
+    def test_catalog_reads_independent_sources_before_waiting_for_account_details(self):
+        # 暂缓账号详情响应，其余三路应能发出请求，返回顺序不影响目录合并
+        callback=self.host.callback
+        waiting=[]
+        def hold(msg,body):
+            if len(waiting)<4:
+                waiting.append((msg,body))
+                if len(waiting)==4:
+                    for request in reversed(waiting):callback(*request)
+            else:callback(msg,body)
+        self.host.callback=hold
+        status,catalog=self.host.call('GET','catalog')
+        self.assertEqual({msg['method'] for msg,_ in waiting},{'host.http.dispatch','host.auth.list','host.keys.list','host.state.get'})
+        self.assertEqual(status,200)
+        self.assertEqual(catalog['keys'][0]['id'],'fixture-key')
+        self.assertEqual(catalog['accounts'][0]['id'],'fixture-account')
+        self.assertEqual(len(catalog['questions']),10)
+        self.assertFalse(self.host.resident_callbacks)
     def test_catalog_uses_local_name_and_projects_all_groups_without_credentials(self):
         self.host.account_name='  北区主账号  '
         self.host.account_notes='内部备注'
@@ -1538,6 +1570,181 @@ class Integration(unittest.TestCase):
         state=self.monitor_snapshot()['state']
         self.assertFalse(state.get('group_error'))
         self.assertEqual(state['settings']['account_ids'],['fixture-account'])
+    def wait_for_quota(self,code='insufficient_quota',daily_max=48):
+        self.configure_monitor(idle_backoff=False,daily_max=daily_max)
+        self.host.ticket_second='ticket-first'
+        self.host.http_responses=[{'status':429,'error':{'error':{'code':code}}}]
+        before=int(time.time()*1000)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        record=self.host.states['history']['value']['records'][-1]
+        self.assertEqual(record['metrics']['failure']['kind'],'quota_exhausted')
+        self.assertEqual(self.host.proxy.connects,1)
+        snapshot=self.monitor_snapshot()
+        state=snapshot['state']['accounts']['fixture-account']
+        since=state['quota_wait']['since_ms']
+        self.assertGreaterEqual(since,before);self.assertLessEqual(since,int(time.time()*1000))
+        self.assertGreater(state['next_due_ms'],since)
+        if daily_max>1:
+            self.assertEqual(snapshot['availability']['fixture-account']['status'],'等待额度恢复')
+        return since
+    def assert_quota_rechecked(self):
+        snapshot=self.monitor_snapshot()
+        self.assertEqual(snapshot['total_runs'],2)
+        self.assertIsNone(snapshot['state']['accounts']['fixture-account'].get('quota_wait'))
+        self.assertNotEqual(snapshot['availability']['fixture-account']['status'],'等待额度恢复')
+        record=self.host.states['history']['value']['records'][-1]
+        self.assertEqual(record['account_id'],'fixture-account');self.assertEqual(record['status'],'healthy')
+        self.assertIs(record['metrics']['quota_recheck'],True)
+        self.assertEqual(record['metrics']['source'],'scheduled')
+    def test_quota_recheck_after_restart_requires_new_success_for_same_account_once(self):
+        since=self.wait_for_quota()
+        states=self.host.states
+        self.host.close();self.host=Host();self.host.states=states
+        self.host.ticket_second='ticket-first'
+        self.host.completed('different','other-account')
+        self.host.completed('old',completed_at_ms=since-1)
+        self.host.completed('same-time',completed_at_ms=since)
+        self.host.completed('failed',outcome='failed')
+        self.assertEqual(self.host.export_count,0)
+        self.assertEqual(self.task_state()['accounts']['fixture-account']['quota_wait']['since_ms'],since)
+        now=int(time.time()*1000)
+        self.host.completed('success',completed_at_ms=now)
+        self.assert_quota_rechecked()
+        self.host.completed('success',completed_at_ms=now)
+        self.host.completed('next-success')
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.proxy.connects,2);self.assertEqual(self.monitor_snapshot()['total_runs'],2)
+    def test_quota_recheck_takes_priority_over_idle_wakeup_for_same_account(self):
+        self.defer_idle(auto_disable=False)
+        self.assertEqual(self.new_task()[0],200)
+        second=self.host.states['monitor']['value']['tasks'][1]['state']['accounts']['fixture-account']
+        second['next_due_ms']=0
+        self.host.http_responses=[{'status':429,'error':{'error':{'code':'insufficient_quota'}}}]
+        self.host.call('plugin.reconcile',stage='maintenance')
+        tasks=self.host.call('GET','monitor')[1]['tasks']
+        self.assertEqual(tasks[0]['state']['accounts']['fixture-account']['idle_backoff_level'],1)
+        since=tasks[1]['state']['accounts']['fixture-account']['quota_wait']['since_ms']
+        self.host.ticket_second='ticket-first'
+        self.host.completed('same-account',completed_at_ms=since+1)
+        record=self.host.states['history']['value']['records'][-1]
+        self.assertIs(record['metrics']['quota_recheck'],True)
+        self.assertEqual([t['total_runs'] for t in self.host.call('GET','monitor')[1]['tasks']],[0,2])
+        self.assertEqual(self.host.proxy.connects,3)
+    def test_quota_recheck_only_on_fresh_available_snapshot(self):
+        since=self.wait_for_quota('usage_limit_reached')
+        for case in ('unavailable','absent','empty','old','same-time','exhausted','full-window','unknown-percent'):
+            with self.subTest(case=case):
+                self.host.quota_error=case=='unavailable'
+                if case=='empty':self.host.quota_details['observed_at_ms']=since+1
+                if case=='old':self.host.set_quota(since-1)
+                if case=='same-time':self.host.set_quota(since)
+                if case=='exhausted':self.host.set_quota(since+1,limit_reached=True)
+                if case=='full-window':self.host.set_quota(since+1,used_percent=100)
+                if case=='unknown-percent':self.host.set_quota(since+1,used_percent=None)
+                calls=len(self.host.calls)
+                self.host.call('plugin.reconcile',stage='maintenance')
+                self.assertIn('host.data.quota.details',self.host.calls[calls:])
+                self.assertEqual(self.host.proxy.connects,1)
+                self.assertEqual(self.task_state()['accounts']['fixture-account']['quota_wait']['since_ms'],since)
+        self.host.set_quota(since+2)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assert_quota_rechecked()
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.proxy.connects,3)
+        self.assertNotIn('host.quota_observations.refresh',self.host.calls)
+    def test_quota_recheck_official_reset_and_retry_after_precede_regular_schedule(self):
+        self.configure_monitor(auto_disable=False,idle_backoff=False)
+        reset=int(time.time())+100
+        self.host.http_responses=[{'status':429,'headers':{'Retry-After':'60'},'error':{'error':{'type':'usage_limit_reached','code':'rate_limit_exceeded','resets_at':reset}}}]
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        status=self.task_state()['accounts']['fixture-account']
+        since=status['quota_wait']['since_ms']
+        self.assertEqual(status['next_due_ms'],reset*1000)
+        self.assertEqual(status['quota_wait']['not_before_ms'],since+60_000)
+        # 保存、暂停和继续不应抹掉同一账号与模型的上游等待要求
+        self.configure_monitor(auto_disable=False,interval_minutes=5)
+        self.assertEqual(self.control(True)[0],200)
+        self.assertEqual(self.control(False)[0],200)
+        saved=self.task_state()['accounts']['fixture-account']
+        self.assertEqual(saved.get('quota_wait'),status['quota_wait'])
+        self.assertEqual(saved['next_due_ms'],reset*1000)
+        self.host.completed('quota-too-soon',completed_at_ms=since+1)
+        self.assertEqual(self.host.proxy.connects,1)
+        self.host.ticket_second='ticket-first'
+        status=self.task_state()['accounts']['fixture-account']
+        status['quota_wait']['not_before_ms']=since
+        status['next_due_ms']=since
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assert_quota_rechecked()
+    def test_quota_recheck_survives_group_rejoin_but_not_a_model_change(self):
+        since=self.wait_for_quota()
+        self.configure_monitor(group_ids=['fixture-group'],account_ids=[])
+        groups=self.host.account_groups
+        self.host.account_groups=[]
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.task_state()['settings']['account_ids'],[])
+        self.host.account_groups=groups
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.task_state()['settings']['account_ids'],['fixture-account'])
+        self.assertEqual(self.task_state()['accounts']['fixture-account']['quota_wait']['since_ms'],since)
+        self.host.model_names.append('other-model')
+        self.configure_monitor(model='other-model')
+        self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('quota_wait'))
+        self.host.completed('previous-target',completed_at_ms=since+1)
+        self.assertEqual(self.host.proxy.connects,1)
+    def test_quota_recheck_ignores_idle_backoff_and_obeys_quiet_time(self):
+        since=self.wait_for_quota()
+        state=self.task_state();state['settings']['idle_backoff']=True
+        minute=(int(time.time()/60)+480)%1440
+        fmt=lambda m:f'{(m%1440)//60:02d}:{m%60:02d}'
+        state['settings']['quiet_hours']={'start':fmt(minute-1),'end':fmt(minute+2)}
+        self.host.completed('quiet',completed_at_ms=since+1)
+        self.host.set_quota(since+1)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.proxy.connects,1)
+        self.task_state()['settings']['quiet_hours']=None
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assert_quota_rechecked()
+        self.assertEqual(self.host.usage_queries,[])
+    def test_quota_recheck_unknown_snapshot_keeps_regular_interval(self):
+        self.wait_for_quota()
+        due=self.task_state()['accounts']['fixture-account']['next_due_ms']
+        self.host.quota_error=True
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.task_state()['accounts']['fixture-account']['next_due_ms'],due)
+        self.assertEqual(self.host.proxy.connects,1)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.proxy.connects,3)
+        self.assertEqual(self.monitor_snapshot()['total_runs'],2)
+        self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('quota_wait'))
+    def test_quota_recheck_ignores_manual_exhaustion_and_scheduled_rate_limit(self):
+        self.configure_monitor()
+        self.host.http_responses=[{'status':429,'error':{'error':{'code':'insufficient_quota'}}},
+            {'status':429,'headers':{'Retry-After':'240'},'error':{'error':{'code':'rate_limit_exceeded'}}}]
+        manual=self.run_request('manual-quota','probe')[1]['record']
+        self.assertEqual(manual['metrics']['failure']['kind'],'quota_exhausted')
+        self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('quota_wait'))
+        self.host.completed('after-manual')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        record=self.host.states['history']['value']['records'][-1]
+        self.assertEqual(record['metrics']['failure']['kind'],'rate_limited')
+        self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('quota_wait'))
+        self.host.completed('after-rate-limit')
+        self.assertEqual(self.host.proxy.connects,2);self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+    def test_quota_recheck_respects_daily_limit(self):
+        since=self.wait_for_quota(daily_max=1)
+        self.host.completed('daily-limit',completed_at_ms=since+1)
+        self.host.set_quota(since+1)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['daily_runs'],1);self.assertEqual(self.host.proxy.connects,1)
+    def test_quota_recheck_respects_pause(self):
+        since=self.wait_for_quota()
+        self.assertEqual(self.control(True)[0],200)
+        self.host.completed('paused',completed_at_ms=since+1)
+        self.host.set_quota(since+1)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(self.host.proxy.connects,1)
     def defer_idle(self,**settings):
         self.configure_monitor(idle_backoff=True,**settings)
         self.due();self.host.call('plugin.reconcile',stage='maintenance')

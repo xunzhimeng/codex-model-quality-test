@@ -1,37 +1,50 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import AccountIdentity from './AccountIdentity.vue'
+import GroupTags from './GroupTags.vue'
 import type { Account, TestRecord } from './api'
 import { groupsFor, inGroup, matchesAccount } from './directory'
-import { matchesQuality, qualityRows, qualityStates, sources, type QualityPage } from './quality'
-import { resultView } from './result'
+import { matchesQuality, qualityGroups, qualityResult, qualityRows, qualityStates, sources, stateLabel, type QualityPage } from './quality'
 
 const props = defineProps<{ page: QualityPage; accounts: Account[]; records: TestRecord[]; loading: boolean }>()
 const emit = defineEmits<{ detail: [record: TestRecord]; probe: [accountId: string, model?: string]; monitor: [] }>()
 const query = ref(''), group = ref(''), source = ref(''), status = ref('')
 const home = computed(() => props.page === 'home')
 const groups = computed(() => groupsFor(props.accounts))
-const accountsById = computed(() => new Map(props.accounts.map(account => [account.id, account])))
-const rows = computed(() => qualityRows(props.page, props.records))
-const matching = computed(() => rows.value.filter(row => {
-  const account = accountsById.value.get(row.record.account_id)
-  return (!source.value || row.source === source.value) && inGroup(account, group.value)
-    && (matchesQuality(row, query.value) || matchesAccount(account, query.value))
-}))
+const byGroup = ref(true)
+const grouped = computed(() => home.value && byGroup.value)
+const rows = computed(() => qualityRows(props.page, props.records, props.accounts))
+const matching = computed(() => rows.value.filter(row =>
+  (!source.value || row.source === source.value) && inGroup(row.account, group.value)
+  && (matchesQuality(row, query.value) || matchesAccount(row.account, query.value))))
 const counts = computed(() => {
   const states = new Set(qualityStates(props.page))
-  for (const row of matching.value) states.add(row.record.status)
+  for (const row of matching.value) states.add(row.result.state)
   if (status.value) states.add(status.value)
-  return ['', ...states].map(state => ({
-    state, label: state ? resultView({ status: state }).label : '全部',
-    count: state ? matching.value.filter(row => row.record.status === state).length : matching.value.length,
-  }))
+  return ['', ...states].map(state => {
+    const items = state ? matching.value.filter(row => row.result.state === state) : matching.value
+    return { state, label: state ? stateLabel(state) : '全部',
+      count: grouped.value ? new Set(items.map(row => row.id)).size : items.length }
+  })
 })
-const visible = computed(() => matching.value.filter(row => !status.value || row.record.status === status.value))
-const pageNumber = ref(1), pageSize = 10
-const pages = computed(() => Math.max(1, Math.ceil(visible.value.length / pageSize)))
-const pageRows = computed(() => visible.value.slice((pageNumber.value - 1) * pageSize, pageNumber.value * pageSize))
-watch([query, group, source, status], () => { pageNumber.value = 1 })
+const visible = computed(() => matching.value.filter(row => !status.value || row.result.state === status.value))
+const buckets = computed(() => grouped.value ? qualityGroups(visible.value, group.value) : [])
+const pageNumber = ref(1)
+const pageSize = 12
+const pages = computed(() => Math.max(1, Math.ceil((grouped.value ? buckets.value.length : visible.value.length) / pageSize)))
+const start = computed(() => (pageNumber.value - 1) * pageSize)
+const pageRows = computed(() => visible.value.slice(start.value, start.value + pageSize))
+// 分组和组内成员独立分页，一个大组不能挤掉其余分组的统计
+const memberPages = ref(new Map<string, number>())
+const pageGroups = computed(() => buckets.value.slice(start.value, start.value + pageSize).map(bucket => {
+  const count = Math.ceil(bucket.total / pageSize)
+  const page = Math.min(memberPages.value.get(bucket.id) || 1, count)
+  return { ...bucket, count, page, rows: bucket.rows.slice((page - 1) * pageSize, page * pageSize) }
+}))
+watch([query, group, source, status, grouped, () => props.page], () => {
+  pageNumber.value = 1
+  memberPages.value.clear()
+})
 watch(pages, count => { pageNumber.value = Math.min(pageNumber.value, count) })
 watch(groups, items => {
   if (group.value && group.value !== 'ungrouped' && !items.some(item => item.id === group.value)) group.value = ''
@@ -44,11 +57,15 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
 <template>
   <section class="panel quality" :aria-busy="loading">
     <div class="section-head">
-      <strong>{{ home ? '各账号与模型的最近探针' : '最近报错' }}</strong>
+      <div v-if="home" class="segments view-switch" role="group" aria-label="探针视图">
+        <button :class="{ active: grouped }" :aria-pressed="grouped" @click="byGroup = true">按分组</button>
+        <button :class="{ active: !grouped }" :aria-pressed="!grouped" @click="byGroup = false">按账号</button>
+      </div>
+      <strong v-else>最近报错</strong>
       <span v-if="loading" class="muted" role="status">正在加载</span>
       <div v-if="home && (rows.length || !loading)" class="inline">
         <button class="text-button" @click="emit('monitor')">查看监控</button>
-        <button class="primary" :disabled="loading" @click="emit('probe', '')">新建探针</button>
+        <button class="primary" :disabled="loading && !accounts.length" @click="emit('probe', '')">新建探针</button>
       </div>
       <span v-if="!home" class="muted">仅统计插件保留的调用失败和未取得判定记录</span>
     </div>
@@ -72,35 +89,68 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
             <option v-for="(label, id) in sources" :key="id" :value="id">{{ label }}</option>
           </select>
         </div>
+        <GroupTags v-model="group" :groups="groups" />
       </div>
-      <div v-if="pageRows.length" class="entry-head" aria-hidden="true">
-        <span>账号</span>
-        <span>模型与时间</span>
-        <span>{{ home ? '结果与近期趋势' : '报错与原因' }}</span>
-        <span>操作</span>
-      </div>
-      <article v-for="{ record, sourceLabel, result, reason, trail } in pageRows" :key="record.id" class="entry">
-        <AccountIdentity :account="accountsById.get(record.account_id)" :fallback="record.account_name || record.account_id" />
-        <div class="entry-model">
-          <strong>{{ record.model }}</strong>
-          <small class="num">{{ sourceLabel }} · {{ time(record) }}</small>
-        </div>
-        <div class="entry-result">
-          <span class="badge" :class="result.className">{{ result.label }}</span>
-          <small v-if="reason" class="reason">{{ reason }}</small>
-          <div v-if="trail.length > 1" class="trail" role="group" aria-label="近期探针，从左到右由旧到新">
-            <button v-for="point in trail" :key="point.id"
-              :title="`${time(point)} · ${resultView({ status: point.status }).label}`"
-              :aria-label="`${time(point)} · ${resultView({ status: point.status }).label}详情`"
-              @click="emit('detail', point)"><i :class="point.status" /></button>
+      <template v-if="grouped">
+        <details v-for="bucket in pageGroups" :key="bucket.id" class="bucket" :open="pageGroups.length <= 3 || !!query || !!status">
+          <summary class="group-summary">
+            <span class="group-name">{{ bucket.name }}</span>
+            <span>{{ bucket.total }} 个账号</span>
+            <span :class="{ 'degraded-count': bucket.degraded }">疑似降级 {{ bucket.degraded }}</span>
+            <span :class="{ 'quota-count': bucket.quota }">额度不足 {{ bucket.quota }}</span>
+            <span>未测 {{ bucket.untested }}</span>
+          </summary>
+          <div class="member-grid">
+            <article v-for="member in bucket.rows" :key="member.id" class="member">
+              <div class="member-head">
+                <AccountIdentity :account="member.account" :fallback="member.probes[0]?.record.account_name || member.id" />
+                <button v-if="member.account?.enabled && member.account.probe_supported" class="text-button retest-btn"
+                  :disabled="loading" @click="emit('probe', member.id)">新建探针</button>
+              </div>
+              <span v-if="!member.probes.length" class="muted">未测</span>
+              <button v-for="{ record, result, sourceLabel } in member.probes" :key="record.id" class="model-detail"
+                @click="emit('detail', record)">
+                <span>{{ record.model }}<small class="num">{{ sourceLabel }} · {{ time(record) }}</small></span>
+                <span class="badge" :class="result.className">{{ result.label }}</span>
+              </button>
+            </article>
           </div>
+          <div v-if="bucket.count > 1" class="inline pages">
+            <button :disabled="bucket.page === 1" @click="memberPages.set(bucket.id, bucket.page - 1)">上一页</button>
+            {{ bucket.page }} / {{ bucket.count }}
+            <button :disabled="bucket.page === bucket.count" @click="memberPages.set(bucket.id, bucket.page + 1)">下一页</button>
+          </div>
+        </details>
+      </template>
+      <template v-else>
+        <div v-if="pageRows.length" class="entry-head" aria-hidden="true">
+          <span>账号</span>
+          <span>模型与时间</span>
+          <span>{{ home ? '结果与近期趋势' : '报错与原因' }}</span>
+          <span>操作</span>
         </div>
-        <div class="inline actions">
-          <button class="text-button" @click="emit('detail', record)">详情</button>
-          <button v-if="home && accountsById.get(record.account_id)?.enabled && accountsById.get(record.account_id)?.probe_supported"
-            class="text-button retest-btn" :disabled="loading" @click="emit('probe', record.account_id, record.model)">去复测</button>
-        </div>
-      </article>
+        <article v-for="row in pageRows" :key="row.record?.id ?? `untested:${row.id}`" class="entry">
+          <AccountIdentity :account="row.account" :fallback="row.record?.account_name || row.id" />
+          <div class="entry-model">
+            <strong>{{ row.record?.model || '—' }}</strong>
+            <small v-if="row.record" class="num">{{ row.sourceLabel }} · {{ time(row.record) }}</small>
+          </div>
+          <div class="entry-result">
+            <span class="badge" :class="row.record ? row.result.className : ''">{{ row.result.label }}</span>
+            <div v-if="row.trail.length > 1" class="trail" role="group" aria-label="近期探针，从左到右由旧到新">
+              <button v-for="point in row.trail" :key="point.id"
+                :title="`${time(point)} · ${qualityResult(point).label}`"
+                :aria-label="`${time(point)} · ${qualityResult(point).label}详情`"
+                @click="emit('detail', point)"><i :class="qualityResult(point).state" /></button>
+            </div>
+          </div>
+          <div class="inline actions">
+            <button v-if="row.record" class="text-button" @click="emit('detail', row.record)">详情</button>
+            <button v-if="home && row.account?.enabled && row.account.probe_supported"
+              class="text-button retest-btn" :disabled="loading" @click="emit('probe', row.id, row.record?.model)">{{ row.record ? '去复测' : '新建探针' }}</button>
+          </div>
+        </article>
+      </template>
       <div v-if="pages > 1" class="inline pages"><button :disabled="pageNumber === 1" @click="pageNumber--">上一页</button>{{ pageNumber }} / {{ pages }}<button :disabled="pageNumber === pages" @click="pageNumber++">下一页</button></div>
       <div v-if="!visible.length" class="empty">没有匹配的记录 <button class="text-button" @click="clearFilters">清空筛选</button></div>
     </template>
@@ -119,6 +169,10 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
   border-radius: 11px;
   background: var(--surface-sunken);
 }
+@media (min-width: 1360px) {
+  .control-bar { grid-template-columns: auto minmax(460px, 1fr); align-items: center; }
+}
+.group-tags { grid-column: 1 / -1; }
 .counts { gap: 6px; }
 .counts button {
   display: inline-flex;
@@ -190,7 +244,20 @@ i.inconclusive { background: transparent; box-shadow: inset 0 0 0 2px var(--mute
 .entry-model strong { display: block; font-size: 13px; font-weight: 600; color: var(--text); }
 .entry-result { display: grid; gap: 4px; justify-items: start; }
 .badge { white-space: normal; }
-.reason { color: var(--danger); font-weight: 500; }
+.bucket + .bucket { margin-top: 12px; }
+.group-summary { border-radius: 8px; }
+.member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 8px; margin-top: 6px; }
+.member { min-width: 0; padding: 10px; border-radius: 8px; background: var(--surface-subtle); }
+.member-head, .model-detail { display: flex; justify-content: space-between; gap: 8px; }
+.member-head { align-items: flex-start; margin-bottom: 6px; }
+.member-head .text-button { flex: none; }
+.model-detail { width: 100%; text-align: left; background: var(--surface); padding: 6px 8px; font-weight: 500; white-space: normal; }
+.model-detail + .model-detail { margin-top: 4px; }
+.model-detail > span { min-width: 0; }
+.model-detail .badge { max-width: 44%; flex: none; }
+.model-detail:hover { background: var(--surface-hover); }
+i.quota_exhausted { background: var(--danger); }
+.counts button.state-quota_exhausted[aria-pressed=true] { background: var(--danger-bg); color: var(--danger); }
 .actions { justify-content: flex-end; gap: 4px; flex-wrap: nowrap; }
 .retest-btn { background: var(--tint); font-weight: 550; }
 .retest-btn:hover:not(:disabled) { background: var(--tint-strong); }

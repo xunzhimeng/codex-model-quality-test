@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import ts from 'typescript'
-import { reactive, nextTick } from 'vue'
+import { createSSRApp, reactive, nextTick } from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import { compileScript, parse } from 'vue/compiler-sfc'
 
 const require = createRequire(import.meta.url)
@@ -15,11 +16,15 @@ function load(source, imports = {}) {
   return exports
 }
 const result = load(read('result.ts'))
-const quality = load(read('quality.ts'), { './result': result })
+const directory = load(read('directory.ts'))
+const quality = load(read('quality.ts'), { './result': result, './directory': directory })
 const { descriptor } = parse(read('QualityView.vue'))
-const view = load(compileScript(descriptor, { id: 'quality' }).content, {
-  './result': result, './quality': quality, './directory': load(read('directory.ts')), './AccountIdentity.vue': {},
-}).default
+const component = file => load(compileScript(parse(read(file)).descriptor, { id: file, inlineTemplate: true }).content)
+const imports = {
+  './quality': quality, './directory': directory, './AccountIdentity.vue': component('AccountIdentity.vue'),
+  './GroupTags.vue': component('GroupTags.vue'),
+}
+const view = load(compileScript(descriptor, { id: 'quality' }).content, imports).default
 const probe = (id, status, fields = {}) => ({
   id, status, mode: 'probe', account_id: 'a', account_name: '旧账号', model: 'Model-X', metrics: {}, ...fields,
 })
@@ -40,14 +45,14 @@ test('报错只按最终状态选取，不从答错、疑似降级、未确认�
   records.push(probe('test', 'failed', { mode: 'question' }))
   const rows = quality.qualityRows('errors', records)
   assert.deepEqual(rows.map(row => row.record.id), ['inconclusive', 'test'])
-  assert.equal(rows[0].result.label, '未取得判定')
-  assert.equal(rows[0].reason, 'HTTP 429 · 上游限流')
+  assert.equal(rows[0].result.label, 'HTTP 429 · 上游限流')
+  assert.equal(rows[0].result.state, 'inconclusive')
   assert.equal(rows[1].source, 'unknown')
   assert.equal(rows[1].result.label, '调用失败')
   const [legacy] = quality.qualityRows('errors', [probe('legacy', 'failed', { mode: 'question', detail: '模型调用失败，HTTP 403，安全摘要' })])
-  assert.equal(legacy.reason, 'HTTP 403')
+  assert.equal(legacy.result.label, 'HTTP 403')
   assert.equal(quality.matchesQuality(legacy, '403'), true)
-  assert.equal(quality.qualityRows('home', records)[0].reason, '')
+  assert.equal(quality.qualityRows('home', records)[0].result.label, '未发现降级')
 })
 
 test('搜索和原因摘要不含自由文本、回答、Key 或原始指标', () => {
@@ -58,7 +63,10 @@ test('搜索和原因摘要不含自由文本、回答、Key 或原始指标', (
   assert.equal(quality.matchesQuality(row, secret), false)
   assert.equal(quality.matchesQuality(row, '  MODEL-x '), true)
   assert.equal(quality.matchesQuality(row, '旧账号'), true)
-  assert.ok(!row.reason.includes(secret))
+  assert.equal(row.result.label, '调用失败')
+  assert.equal(quality.qualityResult(probe(4, 'inconclusive', { detail: `timeout ${secret}` })).label, '请求超时')
+  assert.equal(quality.qualityResult(probe(2, 'inconclusive', { detail: `失败 ${secret}` })).label, '未取得判定')
+  assert.equal(quality.qualityResult(probe(3, 'failed', { metrics: { failure: { kind: 'timeout', message: secret } } })).label, '请求超时')
 })
 
 test('筛选与计数使用同一批最新结果，切换至报错页恢复全部保留记录', async () => {
@@ -82,4 +90,85 @@ test('筛选与计数使用同一批最新结果，切换至报错页恢复全�
   props.page = 'errors'
   await nextTick()
   assert.deepEqual(ids(), [2])
+})
+
+const quota = { failure: { kind: 'quota_exhausted', http_status: 429, message: 'private' } }
+const groupA = { id: 'a', name: '甲', enabled: true }
+const groupB = { id: 'b', name: '乙', enabled: true }
+const account = (id, groups = []) => ({ id, name: id, enabled: true, probe_supported: true, groups })
+
+test('首页和最近报错保留分组下拉，同时提供当前目录的分组按钮', async () => {
+  const QualityView = load(compileScript(descriptor, { id: 'quality', inlineTemplate: true }).content, imports).default
+  for (const page of ['home', 'errors']) {
+    const html = await renderToString(createSSRApp(QualityView, {
+      page, accounts: [account('a', [groupA]), account('b')], records: [probe(1, 'failed')], loading: false,
+    }))
+    assert.match(html, /<select aria-label="账号分组"/)
+    assert.match(html, /aria-pressed="true">全部</)
+    assert.match(html, /aria-pressed="false">未分组</)
+    assert.match(html, /aria-pressed="false">甲</)
+  }
+  const html = await renderToString(createSSRApp(imports['./GroupTags.vue'].default, {
+    groups: [groupA], modelValue: 'a', ungrouped: false,
+  }))
+  assert.doesNotMatch(html, /未分组/)
+  assert.match(html, /aria-pressed="true">甲</)
+})
+
+test('多模型先取最新再按账号计数，多组各计一次，选择单组后不展示其它组', async () => {
+  const props = reactive({ page: 'home', accounts: [account('a', [groupA, groupB]), account('b', [groupA]), account('c')],
+    records: [probe(1, 'healthy'), probe(2, 'degraded', { model: 'Y' }), probe(3, 'degraded', { model: 'Z' }),
+      probe(4, 'inconclusive', { metrics: quota, model: 'Q' }), probe(5, 'degraded', { account_id: 'b', mode: 'question' })] })
+  const vm = view.setup(props, { expose() {}, emit() {} })
+  const summary = () => vm.pageGroups.value.map(g => [g.name, g.total, g.degraded, g.quota, g.untested])
+  assert.deepEqual(summary(), [['甲', 2, 1, 1, 1], ['乙', 1, 1, 1, 0], ['未分组', 1, 0, 0, 1]])
+  assert.equal(vm.counts.value.find(item => item.state === 'degraded').count, 1)
+  vm.group.value = 'a'
+  assert.deepEqual(summary(), [['甲', 2, 1, 1, 1]])
+  vm.status.value = 'untested'
+  assert.deepEqual(summary(), [['甲', 1, 0, 0, 1]])
+  assert.equal(vm.pageGroups.value[0].rows[0].id, 'b')
+  vm.clearFilters()
+  vm.query.value = 'Model-X'
+  assert.deepEqual(summary(), [['甲', 1, 0, 0, 0], ['乙', 1, 0, 0, 0]])
+  vm.clearFilters()
+  vm.byGroup.value = false
+  await nextTick()
+  assert.deepEqual(summary(), [])
+  assert.deepEqual(vm.pageRows.value.map(row => row.record?.id), [1, 2, 3, 4, undefined, undefined])
+})
+
+test('分组分页不截断组头统计，跨页成员不重复，筛选后重置页码', async () => {
+  const accounts = Array.from({ length: 30 }, (_, id) => account(`member-${id}`, [groupA]))
+  const vm = view.setup(reactive({ page: 'home', accounts: [...accounts, account('other', [groupB])], records: [probe(1, 'degraded', { account_id: 'member-0' })] }), { expose() {}, emit() {} })
+  assert.equal(vm.pageGroups.value[0].count, 3)
+  assert.equal(vm.pageGroups.value[1].total, 1)
+  const ids = []
+  for (let page = 1; page <= vm.pageGroups.value[0].count; page++) {
+    vm.memberPages.value.set(vm.pageGroups.value[0].id, page)
+    const [bucket] = vm.pageGroups.value
+    assert.equal(bucket.total, 30)
+    assert.equal(bucket.degraded, 1)
+    assert.equal(bucket.untested, 29)
+    ids.push(...bucket.rows.map(member => member.id))
+  }
+  assert.deepEqual(ids, accounts.map(a => a.id))
+  vm.query.value = 'member-2'
+  await nextTick()
+  assert.equal(vm.pageNumber.value, 1)
+  assert.equal(vm.pageGroups.value[0].total, 11)
+})
+
+test('额度不足在首页和报错页独立筛选，不将普通 429 或重试成功计入', () => {
+  const records = [probe(1, 'inconclusive', { metrics: quota }), probe(2, 'failed', { model: 'Y', metrics: quota }),
+    probe(3, 'healthy', { model: 'Z', metrics: quota }), probe(4, 'inconclusive', { model: 'Q', metrics: { failure: { kind: 'rate_limited', http_status: 429 } } })]
+  for (const page of ['home', 'errors']) {
+    const vm = view.setup(reactive({ page, accounts: [account('a')], records }), { expose() {}, emit() {} })
+    vm.status.value = 'quota_exhausted'
+    assert.deepEqual(vm.visible.value.map(row => row.result.label), ['额度不足', '额度不足'])
+    assert.equal(vm.counts.value.find(item => item.state === 'quota_exhausted').count, page === 'home' ? 1 : 2)
+    vm.status.value = 'inconclusive'
+    assert.deepEqual(vm.visible.value.map(row => row.record.id), [4])
+    if (page === 'errors') assert.deepEqual(vm.pageGroups.value, [])
+  }
 })

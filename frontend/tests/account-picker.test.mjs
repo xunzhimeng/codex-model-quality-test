@@ -21,13 +21,48 @@ function load(file, imports = {}) {
 const directory = load('directory.ts')
 const picker = load('account-picker.ts', { './directory': directory })
 const { accountOptions, filterOptions, updateSelection } = picker
+const tags = load('GroupTags.vue')
 const AccountPicker = load('AccountPicker.vue', {
+  './GroupTags.vue': tags,
   './AccountIdentity.vue': load('AccountIdentity.vue'), './directory': directory, './account-picker': picker,
 }).default
 
 function account(id, overrides = {}) {
   return { id, name: id, groups: [], provider: 'openai', authentication_kind: 'oauth', enabled: true, probe_supported: true, proxy_configured: false, ...overrides }
 }
+
+test('分组快捷按钮与下拉框联动，只改变可见账号，不修改已选账号', async () => {
+  const group = { id: 'g', name: '很长的组名'.repeat(16), enabled: true }
+  const accounts = [account('in-group', { groups: [group] }), account('outside')]
+  const events = []
+  const render = AccountPicker.setup({ accounts, mode: 'probe', modelValue: ['outside'] }, { emit: (...args) => events.push(args) })
+  let tree
+  const html = () => renderToString(createSSRApp({ render: () => (tree = render({}, [])) }))
+  function* nodes(node) {
+    yield node
+    if (Array.isArray(node.children)) for (const child of node.children) yield* nodes(child)
+  }
+  function click(name) {
+    const props = [...nodes(tree)].find(node => node.type === tags.default).props
+    const buttons = tags.default.setup({ ...props, ungrouped: true }, { emit: (_, value) => props['onUpdate:modelValue'](value) })
+    const button = [...nodes(buttons({}, []))].find(node => node.type === 'button' && node.children === name)
+    assert.equal(button.props.type, 'button')
+    button.props.onClick()
+  }
+  assert.match(await html(), /aria-pressed="true">全部</)
+  click(group.name)
+  const filtered = await html()
+  assert.ok(filtered.includes(`title="${group.name}"`))
+  assert.match(filtered, /value="in-group"/)
+  assert.doesNotMatch(filtered, /value="outside"/)
+  const select = [...nodes(tree)].find(node => node.type === 'select')
+  assert.equal(select.dirs[0].value, group.id)
+  select.props['onUpdate:modelValue']('ungrouped')
+  assert.match(await html(), /aria-pressed="true">未分组</)
+  click('全部')
+  assert.match(await html(), /value="outside" checked/)
+  assert.deepEqual(events, [])
+})
 
 test('跨分组追加时保留原选择，取消只影响筛选内账号', () => {
   const group = { id: 'a', name: '第一组', enabled: true }

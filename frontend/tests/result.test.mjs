@@ -19,7 +19,7 @@ const round = (attempt, fields = {}) => ({ attempt, phase: '首轮获取门票',
 test('所有结构化失败显示具体分类并共用错误颜色', () => {
   const labels = {
     timeout: '请求超时', connection_error: '连接失败', read_error: '响应读取失败', rate_limited: '上游限流',
-    quota_exhausted: '额度耗尽', authentication: '认证失败', permission_denied: '权限不足', model_unavailable: '模型不可用',
+    quota_exhausted: '额度不足', authentication: '认证失败', permission_denied: '权限不足', model_unavailable: '模型不可用',
     invalid_request: '请求无效', upstream_error: '上游错误', stream_error: '响应流失败', invalid_response: '响应无效',
     missing_ticket: '未返回门票', preparation: '探针准备失败',
   }
@@ -31,11 +31,20 @@ test('所有结构化失败显示具体分类并共用错误颜色', () => {
 })
 
 test('HTTP状态与错误分类均保留，不把额度错误误标成限流', () => {
-  for (const [http_status, kind, reason] of [[429, 'rate_limited', '上游限流'], [429, 'quota_exhausted', '额度耗尽'], [401, 'authentication', '认证失败'], [403, 'permission_denied', '权限不足'], [500, 'upstream_error', '上游错误'], [503, 'upstream_error', '上游错误']]) {
+  for (const [http_status, kind, reason] of [[429, 'rate_limited', '上游限流'], [429, 'quota_exhausted', '额度不足'], [401, 'authentication', '认证失败'], [403, 'permission_denied', '权限不足'], [500, 'upstream_error', '上游错误'], [503, 'upstream_error', '上游错误']]) {
     assert.equal(resultView(record({ failure: failure(kind, { http_status }) })).label, `HTTP ${http_status} · ${reason}`)
   }
   assert.equal(failureLabel(failure('future_kind', { message: '安全的新分类', http_status: 502 })), 'HTTP 502 · 安全的新分类')
   assert.equal(failureLabel(failure('stream_error', { http_status: 200 })), '响应流失败')
+})
+
+test('额度不足只依据最终错误，不把普通限流或前次失败当作缺额', () => {
+  const quota = failure('quota_exhausted', { http_status: 429 })
+  assert.equal(result.isQuotaFailure(record({ failure: quota })), true)
+  assert.equal(result.isQuotaFailure(record({ failure: failure('rate_limited', { http_status: 429 }) })), false)
+  assert.equal(result.isQuotaFailure(record({ failure: quota }, { status: 'healthy' })), false)
+  assert.equal(result.isQuotaFailure(record({ attempts: [{ failure: quota }] })), false)
+  assert.equal(resultView({ status: 'quota_exhausted' }).label, '额度不足')
 })
 
 test('healthy与degraded保留原标签和颜色，包括前一次尝试曾失败的记录', () => {
@@ -176,7 +185,7 @@ function bindings(file, globals = {}) {
     vue: { ...vue, onMounted: () => {} }, './api': { request: async () => { throw new Error('测试不应发起请求') } },
     './result': result, './queue': queue, './models': models, './MonitorPanel.vue': {}, './ProbeDetails.vue': {},
     './directory': load(readFileSync(new URL('../src/directory.ts', import.meta.url), 'utf8')),
-    './AccountIdentity.vue': {}, './AccountPicker.vue': {}, './QualityView.vue': {},
+    './AccountIdentity.vue': {}, './AccountPicker.vue': {}, './QualityView.vue': {}, './GroupTags.vue': {}, './dialog': {},
   }, globals).default
   return component.setup({ accounts: [], keys: [] }, { expose: () => {} })
 }

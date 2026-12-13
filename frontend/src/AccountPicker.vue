@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import AccountIdentity from './AccountIdentity.vue'
+import GroupTags from './GroupTags.vue'
 import type { Account } from './api'
 import { groupsFor } from './directory'
 import { accountOptions, filterOptions, monitorLimit, updateSelection, type AccountOption } from './account-picker'
@@ -59,6 +60,7 @@ function change(rows: AccountOption[], add: boolean) {
         <option v-for="item in groups" :key="item.id" :value="item.id">{{ item.name }}{{ item.enabled ? '' : ' · 已停用' }}</option>
       </select>
     </div>
+    <GroupTags v-model="group" :groups="groups" />
     <div class="inline actions batch-bar">
       <span class="muted scope-count num">匹配 {{ matches.length }}</span>
       <div class="inline batch-buttons">
@@ -128,6 +130,7 @@ function change(rows: AccountOption[], add: boolean) {
 .filters input, .filters select { background: var(--surface); }
 .filters input { flex: 2 1 200px; }
 .filters select { flex: 1 1 150px; max-width: 100%; }
+.group-tags { margin-bottom: 8px; }
 .batch-bar {
   justify-content: space-between;
   gap: 6px 10px;

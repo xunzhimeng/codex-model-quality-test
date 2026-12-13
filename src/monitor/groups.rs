@@ -1,5 +1,5 @@
 //! 从当前账号目录解析动态任务范围，保留离组账号的计数和停用凭证
-use super::{MINUTE, Registry, Settings, State, bounded_error};
+use super::{Registry, Settings, State, bounded_error};
 use crate::accounts::AccountInfo;
 use std::collections::BTreeMap;
 
@@ -59,7 +59,7 @@ impl State {
                 let status = self.accounts.entry(id.clone()).or_default();
                 status.reset_confirmation();
                 status.reset_idle_backoff();
-                status.next_due_ms = now + u64::from(self.settings.interval_minutes) * MINUTE;
+                status.schedule_regular(now, self.settings.interval_minutes);
             }
         }
         self.settings.account_ids = members;

@@ -10,18 +10,18 @@ export interface Round {
 }
 export interface ProbeMetrics {
   failure?: Failure | null; attempt_count?: number; retry_stop?: string | null; attempts?: Attempt[]; rounds?: Round[]
-  source?: string; idle_wakeup?: boolean; transport?: string; client_key_id?: string; key_billed?: boolean; criterion?: string; new_ticket?: boolean
+  source?: string; idle_wakeup?: boolean; quota_recheck?: boolean; transport?: string; client_key_id?: string; key_billed?: boolean; criterion?: string; new_ticket?: boolean
   monitor?: { task_id?: string; task_name?: string; confirmation?: boolean; streak?: number; threshold?: number; action?: string; detail?: string }
 }
 interface Result { status: string; detail?: string | null; metrics?: unknown }
 interface AttemptGroup { number: number | null; attempt: Attempt | null; rounds: Round[] }
 const statusLabels: Record<string, string> = {
   correct: '答对', wrong: '答错', completed: '已完成', failed: '调用失败', running: '结果未确认', skipped: '未执行', interrupted: '执行中断',
-  healthy: '未发现降级', degraded: '疑似降级', inconclusive: '未取得判定',
+  healthy: '未发现降级', degraded: '疑似降级', inconclusive: '未取得判定', quota_exhausted: '额度不足',
 }
 const failureLabels: Record<string, string> = {
   timeout: '请求超时', connection_error: '连接失败', read_error: '响应读取失败', rate_limited: '上游限流',
-  quota_exhausted: '额度耗尽', authentication: '认证失败', permission_denied: '权限不足', model_unavailable: '模型不可用',
+  quota_exhausted: '额度不足', authentication: '认证失败', permission_denied: '权限不足', model_unavailable: '模型不可用',
   invalid_request: '请求无效', upstream_error: '上游错误', stream_error: '响应流失败', invalid_response: '响应无效',
   missing_ticket: '未返回门票', preparation: '探针准备失败',
 }
@@ -71,13 +71,20 @@ export function attemptSummary(value: unknown) {
   const stop = metrics.retry_stop ? retryStopLabels[metrics.retry_stop] : ''
   return [count === undefined ? '' : `共 ${count} 次尝试`, stop ? `停止重试：${stop}` : '', retryAfterSummary(metrics.failure)].filter(Boolean).join(' · ')
 }
+// 只认终态中的明确额度错误，不把一般 429、早期失败或超时当作额度不足
+export function isQuotaFailure(result?: Result | null) {
+  if (!result) return false
+  if (result.status === 'quota_exhausted') return true
+  return (result.status === 'inconclusive' || result.status === 'failed')
+    && metricsOf(result.metrics).failure?.kind === 'quota_exhausted'
+}
 export function resultView(result: Result) {
   const metrics = metricsOf(result.metrics)
   const settled = ['correct', 'wrong', 'healthy', 'degraded'].includes(result.status)
   const failure = settled ? '' : metrics.failure ? failureLabel(metrics.failure) : legacyFailure(result, metrics)
   return {
     label: failure || statusLabels[result.status] || result.status || '尚未执行',
-    className: failure ? 'failed' : result.status === 'completed' ? 'healthy' : result.status,
+    className: failure || result.status === 'quota_exhausted' ? 'failed' : result.status === 'completed' ? 'healthy' : result.status,
     attempts: attemptSummary(metrics),
   }
 }

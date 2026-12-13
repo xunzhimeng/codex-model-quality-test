@@ -94,7 +94,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && event.terminal.send_state != gateway_plugin_sdk::SendState::NotSent
                 {
                     app.monitor
-                        .wake(&app, &call.host, id, event.completed_at_ms)
+                        .wake(
+                            &app,
+                            &call.host,
+                            id,
+                            event.completed_at_ms,
+                            event.terminal.outcome
+                                == gateway_plugin_sdk::call::observation::RequestOutcome::Succeeded,
+                        )
                         .await
                         .map_err(|error| {
                             gateway_plugin_sdk::PluginFault::new(

@@ -9,11 +9,11 @@ const source = readFileSync(new URL('../src/models.ts', import.meta.url), 'utf8'
 const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const exports = {}
 new Function('require', 'exports', code)(name => name === './api' ? { request: (...args) => requestModels(...args) } : require(name), exports)
-const { chooseModel, useModels } = exports
+const { chooseModel, defaultKey, useModels } = exports
 const { ref } = require('vue')
 test('默认模型只从当前Key可见目录选择并保留有效选择', () => {
-  assert.equal(chooseModel(['other', 'gpt-6-astra'], ''), 'gpt-6-astra')
-  assert.equal(chooseModel(['other', 'gpt-6-astra'], 'other'), 'other')
+  assert.equal(chooseModel(['other', 'gpt-6.1-terra'], ''), 'gpt-6.1-terra')
+  assert.equal(chooseModel(['other', 'gpt-6.1-terra'], 'other'), 'other')
   assert.equal(chooseModel(['only'], 'removed'), 'only')
   assert.equal(chooseModel([], 'removed'), '')
 })
@@ -48,4 +48,26 @@ test('过期失败与finally不会清除新Key的加载状态', async () => {
   assert.equal(model.value, 'old')
   replies.get('second').resolve({ models: ['second-model'] }); await second
   assert.equal(state.modelsLoading.value, false); assert.equal(model.value, 'second-model')
+})
+
+
+test('默认 Key 只匹配启用的「全部测试」，不按名称前缀误选', () => {
+  const keys = [{ id: 'disabled', name: '全部测试', enabled: false }, { id: 'other', name: '全部测试2', enabled: true }]
+  assert.equal(defaultKey(keys), undefined)
+  assert.equal(defaultKey([...keys, { id: 'target', name: '全部测试', enabled: true }]), 'target')
+})
+
+test('同一 Key 合并在途请求，复用成功目录，主动刷新重新读取', async () => {
+  let calls = 0
+  requestModels = async () => ({ models: [String(++calls), 'gpt-6.1-terra'] })
+  const model = ref(''), state = useModels(() => 'key', model)
+  await Promise.all([state.loadModels(), state.loadModels()])
+  assert.equal(model.value, 'gpt-6.1-terra')
+  model.value = '1'
+  await state.loadModels()
+  assert.equal(calls, 1)
+  assert.equal(model.value, '1')
+  await state.loadModels(true)
+  assert.equal(calls, 2)
+  assert.equal(model.value, 'gpt-6.1-terra')
 })

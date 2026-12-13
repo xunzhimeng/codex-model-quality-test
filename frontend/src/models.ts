@@ -1,16 +1,33 @@
 import { ref, type Ref } from 'vue'
-import { request } from './api'
+import { request, type Key } from './api'
+
+export function defaultKey(keys: Key[]) {
+  return keys.find(key => key.enabled && key.name === '全部测试')?.id
+}
 
 export function chooseModel(models: string[], current: string) {
   if (models.includes(current)) return current
-  return models.includes('gpt-6-astra') ? 'gpt-6-astra' : models[0] || ''
+  return models.includes('gpt-6.1-terra') ? 'gpt-6.1-terra' : models[0] || ''
 }
 
 export function useModels(key: () => string | null, model: Ref<string>) {
   const models = ref<string[]>([]), modelsLoading = ref(false), modelsError = ref('')
   let version = 0
-  async function loadModels() {
-    const current = ++version, keyId = key()
+  let lastKey: string | null = null
+  let pending: Promise<void> | undefined
+  // 同一页面只复用当前 Key 的成功目录，手动刷新和切换 Key 时重新查询
+  function loadModels(refresh = false) {
+    const keyId = key()
+    if (!refresh && keyId && keyId === lastKey && (modelsLoading.value || models.value.length)) {
+      if (modelsLoading.value) return pending
+      model.value = chooseModel(models.value, model.value)
+      return
+    }
+    lastKey = keyId
+    pending = fetchModels(keyId, ++version)
+    return pending
+  }
+  async function fetchModels(keyId: string | null, current: number) {
     models.value = []; modelsError.value = ''; modelsLoading.value = false
     if (!keyId) { model.value = ''; return }
     modelsLoading.value = true

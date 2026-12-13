@@ -44,6 +44,8 @@ struct Failure {
     code: Option<&'static str>,
     retryable: bool,
     retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_reset_ms: Option<u64>,
 }
 impl Failure {
     fn new(kind: &'static str, message: impl Into<String>, retryable: bool) -> Self {
@@ -54,6 +56,7 @@ impl Failure {
             code: None,
             retryable,
             retry_after_ms: None,
+            quota_reset_ms: None,
         }
     }
 }
@@ -515,7 +518,10 @@ fn classified_error(value: &Value) -> Option<Failure> {
             .or_else(|| value.get(name).and_then(Value::as_str))
             .unwrap_or("")
     };
-    let code = if field("code").is_empty() {
+    // 部分上游同时返回通用 code 和明确的额度 type，不能只按 HTTP 429 归为限流
+    let code = if field("code").is_empty()
+        || matches!(field("type"), "usage_limit_reached" | "insufficient_quota")
+    {
         field("type")
     } else {
         field("code")
@@ -544,7 +550,7 @@ fn classified_error(value: &Value) -> Option<Failure> {
             false,
         )
     } else if code == "insufficient_quota" || code == "usage_limit_reached" {
-        ("quota_exhausted", "账号额度已耗尽", false)
+        ("quota_exhausted", "账号额度不足", false)
     } else if matches!(code, "rate_limit_exceeded" | "turn_rate_limit_exceeded") {
         ("rate_limited", "上游限流", true)
     } else if matches!(
@@ -575,6 +581,14 @@ fn classified_error(value: &Value) -> Option<Failure> {
         return None;
     };
     let mut failure = Failure::new(kind, text, retryable);
+    if kind == "quota_exhausted" {
+        // usage_limit_reached 提供的窗口重置时间是 Unix 秒，不能将毫秒或无效值直接用于排期
+        failure.quota_reset_ms = error
+            .get("resets_at")
+            .and_then(Value::as_u64)
+            .filter(|seconds| *seconds <= 253_402_300_799)
+            .map(|seconds| seconds * 1000);
+    }
     failure.code = match code {
         "unsupported_parameter" => Some("unsupported_parameter"),
         "unsupported_value" => Some("unsupported_value"),
