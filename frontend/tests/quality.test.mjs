@@ -22,7 +22,7 @@ const { descriptor } = parse(read('QualityView.vue'))
 const component = file => load(compileScript(parse(read(file)).descriptor, { id: file, inlineTemplate: true }).content)
 const imports = {
   './quality': quality, './directory': directory, './AccountIdentity.vue': component('AccountIdentity.vue'),
-  './GroupTags.vue': component('GroupTags.vue'),
+  './GroupTags.vue': component('GroupTags.vue'), './GroupSummary.vue': component('GroupSummary.vue'),
 }
 const view = load(compileScript(descriptor, { id: 'quality' }).content, imports).default
 const probe = (id, status, fields = {}) => ({
@@ -171,4 +171,19 @@ test('额度不足在首页和报错页独立筛选，不将普通 429 或重试
     assert.deepEqual(vm.visible.value.map(row => row.record.id), [4])
     if (page === 'errors') assert.deepEqual(vm.pageGroups.value, [])
   }
+})
+
+
+test('看板隐藏测试组 ALL，不丢失账号、改写目录或误伤相似组名', () => {
+  const all = { id: 'test', name: 'ALL', enabled: true }
+  const other = { id: 'other', name: 'ALL-2', enabled: true }
+  const props = reactive({ page: 'home', accounts: [account('a', [all, groupA]), account('b', [all]), account('c', [other])],
+    records: [probe(1, 'degraded'), probe(2, 'inconclusive', { account_id: 'b', metrics: quota })] })
+  const vm = view.setup(props, { expose() {}, emit() {} })
+  assert.deepEqual(vm.pageGroups.value.map(item => [item.name, item.total]), [['甲', 1], ['未分组', 1], ['ALL-2', 1]])
+  assert.equal(vm.counts.value[0].count, 3)
+  assert.equal(vm.groups.value.some(group => group.name === 'ALL'), false)
+  vm.group.value = 'ungrouped'
+  assert.deepEqual(vm.visible.value.map(row => row.id), ['b'])
+  assert.deepEqual(props.accounts[1].groups, [all])
 })

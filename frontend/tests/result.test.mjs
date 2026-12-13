@@ -185,7 +185,7 @@ function bindings(file, globals = {}) {
     vue: { ...vue, onMounted: () => {} }, './api': { request: async () => { throw new Error('测试不应发起请求') } },
     './result': result, './queue': queue, './models': models, './MonitorPanel.vue': {}, './ProbeDetails.vue': {},
     './directory': load(readFileSync(new URL('../src/directory.ts', import.meta.url), 'utf8')),
-    './AccountIdentity.vue': {}, './AccountPicker.vue': {}, './QualityView.vue': {}, './GroupTags.vue': {}, './dialog': {},
+    './AccountIdentity.vue': {}, './AccountPicker.vue': {}, './QualityView.vue': {}, './GroupTags.vue': {}, './GroupSummary.vue': {}, './dialog': {},
   }, globals).default
   return component.setup({ accounts: [], keys: [] }, { expose: () => {} })
 }

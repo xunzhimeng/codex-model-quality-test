@@ -462,24 +462,13 @@ small {
 
 .view-switch { flex-wrap: nowrap; }
 .view-switch button { min-height: 32px; padding-inline: 14px; }
-.group-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px 16px;
-  width: 100%;
-  padding: 8px 12px;
-  color: var(--text-secondary);
-  background: var(--surface-sunken);
-  font-variant-numeric: tabular-nums;
+.group-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 10px;
+  align-items: start;
 }
-.group-summary .group-name { font-weight: 650; color: var(--text); }
-.group-summary .degraded-count { color: var(--warning); }
-.group-summary .quota-count { color: var(--danger); }
-.group-summary:hover { background: var(--surface-hover); }
-@media (max-width: 560px) {
-  .group-summary { padding: 8px; gap: 5px 9px; }
-  .group-summary .group-name { flex: 1 1 70%; }
-}
+.group-cards > details[open] { grid-column: 1 / -1; }
 
 .account-list {
   max-height: 296px;

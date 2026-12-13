@@ -35,7 +35,7 @@ function task(name, scheduled, paused, ids = []) {
   }
 }
 
-async function panel({ accounts = [account], getGroups, settings = {}, groupError } = {}) {
+async function panel({ accounts = [account], keys = [], getGroups, settings = {}, groupError } = {}) {
   const tasks = [task('Alpha', true, false, ['a', 'removed']), task('Beta', true, true), task('Gamma', false, true)]
   tasks[0].state.last_error = '后台错误摘要'
   Object.assign(tasks[0].state.settings, settings)
@@ -51,9 +51,9 @@ async function panel({ accounts = [account], getGroups, settings = {}, groupErro
     vue: { ...vue, onMounted: callback => { mounted = callback } }, './api': api,
     './models': load('models.ts', { './api': api }), './result': load('result.ts'), './directory': directory,
     './AccountIdentity.vue': identity, './AccountPicker.vue': accountPicker,
-    './GroupTags.vue': groupTags, './dialog': load('dialog.ts'),
+    './GroupTags.vue': groupTags, './GroupSummary.vue': load('GroupSummary.vue'), './dialog': load('dialog.ts'),
   }).default
-  const render = component.setup({ accounts, keys: [], catalogLoading: false }, { emit: (...args) => events.push(args) })
+  const render = component.setup({ accounts, keys, catalogLoading: false }, { emit: (...args) => events.push(args) })
   await mounted()
   // 用真实模板渲染快照，直接触发对应控件的处理器，不依赖浏览器 DOM
   const html = () => renderToString(vue.createSSRApp({ render: () => (tree = render({}, [])) }))
@@ -97,8 +97,10 @@ test('进入监控页加载任务，状态计数互斥，搜索与状态筛选�
   assert.deepEqual(calls, [['monitor'], ['monitor']])
 })
 
-test('账号默认展开，展示处置与真实错误，仅保留记录的结果能打开详情', async () => {
-  const { html, button, events } = await panel()
+test('按账号查看时默认展开，展示处置与真实错误，仅保留记录的结果能打开详情', async () => {
+  const { html, button, events, view } = await panel()
+  await html()
+  view('按账号').onClick()
   const page = await html()
   assert.match(page, /<details open>/)
   for (const text of ['后台错误摘要', '别称', '一组', '停用未确认', '需核对处置', 'HTTP 401 · 认证失败', '共 2 次尝试', '未发现降级']) assert.ok(page.includes(text), text)
@@ -264,7 +266,7 @@ test('创建任务时分组请求失败可重试，目录恢复后重新校验�
 })
 
 function summaries(page) {
-  return [...page.matchAll(/<summary class="group-summary">(.*?)<\/summary>/gs)]
+  return [...page.matchAll(/<summary class="group-summary"[^>]*>(.*?)<\/summary>/gs)]
     .map(match => match[1].replace(/<[^>]+>/g, ' ').trim().replace(/\s+/g, ' '))
 }
 
@@ -338,4 +340,37 @@ test('空组名称补查失败时保留任务和 ID，刷新后不采用旧请�
   const latest = await html()
   assert.doesNotMatch(latest, /目录暂不可用|过期名称/)
   assert.deepEqual(summaries(latest), ['空分组 0 个账号 疑似降级 0 额度不足 0'])
+})
+
+
+test('固定任务只显示任务所用 Key，隐藏 ALL 不影响去重和账号操作', async () => {
+  const all = { id: 'test', name: 'ALL', enabled: true }
+  const accounts = [{ ...account, groups: [group, all] }, { ...account, id: 'b', name: '乙', groups: [all] }]
+  const keys = [{ id: 'selected', name: '全部测试', enabled: true }, { id: 'unused', name: '其他密钥', enabled: true }]
+  const { html, view, calls, button } = await panel({ accounts, keys, settings: { account_ids: ['a', 'b'], client_key_id: 'selected' } })
+  const page = await html()
+  assert.deepEqual(summaries(page), ['未分组 1 个账号 疑似降级 0 额度不足 0', '一组 1 个账号 疑似降级 0 额度不足 0'])
+  assert.match(page, /固定账号 · 2 个账号/)
+  assert.equal(page.match(/全部测试/g)?.length, 1)
+  assert.doesNotMatch(page, /其他密钥|ALL/)
+  view('按账号').onClick()
+  assert.doesNotMatch(await html(), /ALL/)
+  await button('暂停监控 Alpha / 乙').onClick()
+  assert.equal(calls.at(-1)[1].account_id, 'b')
+})
+
+test('显式选择 ALL 的动态任务保留独有成员和编辑范围，隐藏空测试组不会误报未配置', async () => {
+  const all = { id: 'test', name: 'ALL', enabled: true }
+  const accounts = [{ ...account, groups: [group, all] }, { ...account, id: 'b', name: '乙', groups: [all] }]
+  const settings = { account_ids: ['a', 'b'], group_ids: ['test', 'g'] }
+  const { html, edit, submit, calls } = await panel({ accounts, getGroups: () => ({ groups: [all, group] }), settings })
+  const page = await html()
+  assert.deepEqual(summaries(page).sort(), ['一组 1 个账号 疑似降级 0 额度不足 0', '其他账号 1 个账号 疑似降级 0 额度不足 0'].sort())
+  assert.doesNotMatch(page, />ALL</)
+  assert.match(await edit(), />ALL</)
+  await submit()
+  assert.deepEqual(calls.at(-1)[1].settings.group_ids, ['test', 'g'])
+  const emptyTask = await panel({ accounts: [], settings: { account_ids: [], group_ids: ['test'] }, getGroups: () => ({ groups: [all] }) })
+  await vue.nextTick()
+  assert.deepEqual(summaries(await emptyTask.html()), ['其他账号 0 个账号 疑似降级 0 额度不足 0'])
 })

@@ -11,7 +11,7 @@ import ProbeDetails from './ProbeDetails.vue'
 import AccountPicker from './AccountPicker.vue'
 import AccountIdentity from './AccountIdentity.vue'
 import QualityView from './QualityView.vue'
-import { groupsFor, inGroup, matchesAccount } from './directory'
+import { dashboardAccount, groupsFor, inGroup, matchesAccount } from './directory'
 
 const tabs = [
   ['home', '降智中心', 'M3 12h4l3-8 4 16 3-8h4'],
@@ -24,8 +24,9 @@ const tabs = [
 type Tab = typeof tabs[number][0]
 const tab = ref<Tab>('home')
 const catalog = ref<Catalog>({ accounts: [], keys: [], questions: [], bank_version: null, version: '' })
-const directory = computed(() => new Map(catalog.value.accounts.map(a => [a.id, a])))
-const groups = computed(() => groupsFor(catalog.value.accounts))
+const listedAccounts = computed(() => catalog.value.accounts.map(dashboardAccount))
+const directory = computed(() => new Map(listedAccounts.value.map(a => [a.id, a])))
+const groups = computed(() => groupsFor(listedAccounts.value))
 const records = ref<TestRecord[]>([]), evicted = ref(0), historyVersion = ref<number | null>(null)
 const error = ref(''), notice = ref(''), loading = ref(false), historyError = ref('')
 const mode = ref<'probe' | 'question'>('probe'), selectedAccounts = ref<string[]>([]), selectedQuestions = ref<string[]>([])

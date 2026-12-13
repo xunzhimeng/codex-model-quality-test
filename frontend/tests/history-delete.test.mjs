@@ -58,7 +58,7 @@ function record(accountId, accountName, id = `${accountId}-record`) {
 function appWithHistory() {
   const app = App.setup({}, { expose: () => {} })
   app.tab.value = 'history'
-  app.catalog.value = { accounts: [{ id: 'catalog-account', name: '目录名称' }], keys: [], questions: [], bank_version: null, version: '' }
+  app.catalog.value = { accounts: [{ id: 'catalog-account', name: '目录名称', groups: [] }], keys: [], questions: [], bank_version: null, version: '' }
   app.records.value = [record('catalog-account', '历史名称'), record('deleted-account', '已删除账号', 'old-1'), record('deleted-account', '旧名称', 'old-2')]
   app.historyVersion.value = 7
   return app

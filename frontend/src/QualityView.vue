@@ -3,17 +3,19 @@ import { computed, ref, watch } from 'vue'
 import AccountIdentity from './AccountIdentity.vue'
 import GroupTags from './GroupTags.vue'
 import type { Account, TestRecord } from './api'
-import { groupsFor, inGroup, matchesAccount } from './directory'
+import { dashboardAccount, groupsFor, inGroup, matchesAccount } from './directory'
+import GroupSummary from './GroupSummary.vue'
 import { matchesQuality, qualityGroups, qualityResult, qualityRows, qualityStates, sources, stateLabel, type QualityPage } from './quality'
 
 const props = defineProps<{ page: QualityPage; accounts: Account[]; records: TestRecord[]; loading: boolean }>()
 const emit = defineEmits<{ detail: [record: TestRecord]; probe: [accountId: string, model?: string]; monitor: [] }>()
 const query = ref(''), group = ref(''), source = ref(''), status = ref('')
 const home = computed(() => props.page === 'home')
-const groups = computed(() => groupsFor(props.accounts))
+const accounts = computed(() => props.accounts.map(dashboardAccount))
+const groups = computed(() => groupsFor(accounts.value))
 const byGroup = ref(true)
 const grouped = computed(() => home.value && byGroup.value)
-const rows = computed(() => qualityRows(props.page, props.records, props.accounts))
+const rows = computed(() => qualityRows(props.page, props.records, accounts.value))
 const matching = computed(() => rows.value.filter(row =>
   (!source.value || row.source === source.value) && inGroup(row.account, group.value)
   && (matchesQuality(row, query.value) || matchesAccount(row.account, query.value))))
@@ -91,15 +93,9 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
         </div>
         <GroupTags v-model="group" :groups="groups" />
       </div>
-      <template v-if="grouped">
-        <details v-for="bucket in pageGroups" :key="bucket.id" class="bucket" :open="pageGroups.length <= 3 || !!query || !!status">
-          <summary class="group-summary">
-            <span class="group-name">{{ bucket.name }}</span>
-            <span>{{ bucket.total }} 个账号</span>
-            <span :class="{ 'degraded-count': bucket.degraded }">疑似降级 {{ bucket.degraded }}</span>
-            <span :class="{ 'quota-count': bucket.quota }">额度不足 {{ bucket.quota }}</span>
-            <span>未测 {{ bucket.untested }}</span>
-          </summary>
+      <div v-if="grouped" class="group-cards">
+        <details v-for="bucket in pageGroups" :key="bucket.id" class="bucket" :open="pageGroups.length === 1 || !!query || !!status">
+          <GroupSummary :name="bucket.name" :total="bucket.total" :degraded="bucket.degraded" :quota="bucket.quota" :untested="bucket.untested" />
           <div class="member-grid">
             <article v-for="member in bucket.rows" :key="member.id" class="member">
               <div class="member-head">
@@ -121,7 +117,7 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
             <button :disabled="bucket.page === bucket.count" @click="memberPages.set(bucket.id, bucket.page + 1)">下一页</button>
           </div>
         </details>
-      </template>
+      </div>
       <template v-else>
         <div v-if="pageRows.length" class="entry-head" aria-hidden="true">
           <span>账号</span>
@@ -244,8 +240,6 @@ i.inconclusive { background: transparent; box-shadow: inset 0 0 0 2px var(--mute
 .entry-model strong { display: block; font-size: 13px; font-weight: 600; color: var(--text); }
 .entry-result { display: grid; gap: 4px; justify-items: start; }
 .badge { white-space: normal; }
-.bucket + .bucket { margin-top: 12px; }
-.group-summary { border-radius: 8px; }
 .member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 8px; margin-top: 6px; }
 .member { min-width: 0; padding: 10px; border-radius: 8px; background: var(--surface-subtle); }
 .member-head, .model-detail { display: flex; justify-content: space-between; gap: 8px; }

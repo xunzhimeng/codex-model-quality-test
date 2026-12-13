@@ -3,7 +3,8 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { request, type Account, type AccountGroup, type Key, type TestRecord } from './api'
 import { isQuotaFailure, resultView } from './result'
 import { defaultKey, useModels } from './models'
-import { groupMembers, groupsFor, inGroup, matchesAccount } from './directory'
+import { dashboardAccount, groupMembers, groupsFor, inGroup, isDashboardGroup, matchesAccount, otherMembers } from './directory'
+import GroupSummary from './GroupSummary.vue'
 import GroupTags from './GroupTags.vue'
 import { showDialog } from './dialog'
 import AccountIdentity from './AccountIdentity.vue'
@@ -31,6 +32,8 @@ let previousFocus: HTMLElement | null = null
 const quietEnabled = computed({ get: () => !!settings.value?.quiet_hours, set: enabled => { if (settings.value) settings.value.quiet_hours = enabled ? { start: '23:00', end: '07:00' } : null } })
 const { models, modelsLoading, modelsError, loadModels } = useModels(() => settings.value?.client_key_id || null, computed({ get: () => settings.value?.model || '', set: value => { if (settings.value) settings.value.model = value } }))
 const accountsById = computed(() => new Map(props.accounts.map(account => [account.id, account])))
+const dashboard = computed(() => new Map(props.accounts.map(account => [account.id, dashboardAccount(account)])))
+const keyNames = computed(() => new Map(props.keys.map(key => [key.id, key.name || '未命名'])))
 const groupedView = ref(true)
 const directoryGroups = computed(() => new Map(groupsFor(props.accounts).map(group => [group.id, group])))
 const missingGroupIds = computed<string[]>(previous => {
@@ -55,9 +58,12 @@ watch([missingGroupIds, nameRefresh], async ([ids], _, onCleanup) => {
     if (!stale) { extraGroups.value.clear(); nameError.value = (e as Error).message }
   }
 })
+function taskGroupInfo(id: string) {
+  return directoryGroups.value.get(id) || extraGroups.value.get(id) || { id, name: id, enabled: true }
+}
 function groupName(id: string) {
-  const group = directoryGroups.value.get(id) || extraGroups.value.get(id)
-  return group ? group.name + (group.enabled ? '' : '（已停用）') : id
+  const group = taskGroupInfo(id)
+  return group.name + (group.enabled ? '' : '（已停用）')
 }
 const taskGroup = ref(''), memberGroup = ref('')
 const taskFilters = computed(() => {
@@ -68,13 +74,13 @@ const taskFilters = computed(() => {
       for (const id of settings.group_ids) ids.add(id)
     } else {
       for (const id of settings.account_ids) {
-        const account = accountsById.value.get(id)
+        const account = dashboard.value.get(id)
         if (account && !account.groups.length) ungrouped = true
         for (const group of account?.groups || []) ids.add(group.id)
       }
     }
   }
-  const groups = [...ids].map(id => directoryGroups.value.get(id) || extraGroups.value.get(id) || { id, name: id, enabled: true })
+  const groups = [...ids].map(taskGroupInfo).filter(isDashboardGroup)
   return { groups: groups.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')), ungrouped }
 })
 watch(taskFilters, ({ groups, ungrouped }) => {
@@ -92,11 +98,11 @@ const visibleTasks = computed(() => {
     if (selectedStatus.value !== '全部' && selectedStatus.value !== taskStatus(task)) return false
     const { model, account_ids, group_ids } = task.state.settings
     const group = taskGroup.value
-    if (group && !(group_ids?.length ? group_ids.includes(group) : account_ids.some(id => inGroup(accountsById.value.get(id), group)))) return false
+    if (group && !(group_ids?.length ? group_ids.includes(group) : account_ids.some(id => inGroup(dashboard.value.get(id), group)))) return false
     if (!query || `${task.name} ${model}`.toLowerCase().includes(query)) return true
-    if (group_ids?.some(id => (!group || id === group) && groupName(id).toLowerCase().includes(query))) return true
+    if (group_ids?.some(id => (!group || id === group) && isDashboardGroup(taskGroupInfo(id)) && groupName(id).toLowerCase().includes(query))) return true
     return account_ids.some(id => {
-      const account = accountsById.value.get(id)
+      const account = dashboard.value.get(id)
       if (!inGroup(account, group)) return false
       return account ? matchesAccount(account, query) : id.toLowerCase().includes(query)
     })
@@ -181,7 +187,7 @@ function accountResult(status?: Status) {
 function accountSections(task: Task) {
   const { account_ids, group_ids } = task.state.settings
   const group = taskGroup.value
-  const rows = [...new Set(account_ids)].filter(id => inGroup(accountsById.value.get(id), group)).map(id => {
+  const rows = [...new Set(account_ids)].filter(id => inGroup(dashboard.value.get(id), group)).map(id => {
     const status = task.state.accounts[id], record = status?.last_result
     const quota = !!status?.quota_wait || isQuotaFailure(record || { status: status?.last_status || '' })
     const degraded = !quota && (record?.status || status?.last_status) === 'degraded'
@@ -191,10 +197,15 @@ function accountSections(task: Task) {
   const buckets = groupMembers(rows, group_ids).filter(bucket => !group || group === 'ungrouped' || bucket.id === `group:${group}`)
   if (!group_ids?.length) return buckets
   // 动态任务只展示选定分组，已离组的上次同步成员仍可切至「按账号」操作
-  const remaining = new Map(group_ids.filter(id => !group || id === group).map(id => [`group:${id}`, id]))
-  const sections = buckets.filter(bucket => remaining.delete(bucket.id))
-  for (const [key, id] of remaining) {
-    sections.push({ id: key, name: groupName(id), rows: [], degraded: 0, quota: 0 })
+  const remaining = new Map<string, string>()
+  for (const id of group_ids) {
+    if (group && group !== id) continue
+    if (isDashboardGroup(taskGroupInfo(id))) remaining.set(`group:${id}`, groupName(id))
+    else if (group_ids.length === 1) remaining.set(otherMembers, otherMembers)
+  }
+  const sections = buckets.filter(bucket => remaining.delete(bucket.id) || bucket.id === otherMembers)
+  for (const [id, name] of remaining) {
+    sections.push({ id, name, rows: [], degraded: 0, quota: 0 })
   }
   return sections
 }
@@ -375,7 +386,9 @@ onMounted(load)
         </div>
         <div class="inline muted task-info num">
           <span class="task-model">{{ task.state.settings.model || '未选模型' }}</span>
+          <span v-if="task.state.settings.client_key_id">任务 Key：{{ keyNames.get(task.state.settings.client_key_id) || (catalogLoading ? '加载中' : '名称不可用') }}</span>
           <span v-if="task.state.settings.group_ids?.length">按分组 · {{ task.state.settings.group_ids.length }} 个分组 · 上次同步 {{ task.state.settings.account_ids.length }} 个账号</span>
+          <span v-else>固定账号 · {{ task.state.settings.account_ids.length }} 个账号</span>
           <span>每 {{ task.state.settings.interval_minutes }} 分钟{{ task.state.settings.idle_backoff ? `（空闲最高 ${task.state.settings.interval_minutes * 8} 分钟）` : '' }}</span>
           <span>日限 {{ task.state.settings.daily_max }} 次/账号</span>
           <span>累计 {{ task.total_runs }} / 今日 {{ task.daily_runs }}</span>
@@ -384,18 +397,14 @@ onMounted(load)
         <div v-if="task.state.group_error" role="alert" class="alert warning">{{ task.state.group_error }}</div>
         <div v-if="task.state.last_error && task.state.last_error !== task.state.group_error" role="alert" class="alert warning">{{ task.state.last_error }}</div>
         <p v-if="!sections.length" class="muted">尚未配置监控账号</p>
-        <details v-for="section in sections" :key="section.id" open>
-          <summary v-if="groupedView" class="group-summary">
-            <span class="group-name">{{ section.name }}</span>
-            <span>{{ section.rows.length }} 个账号</span>
-            <span :class="{ 'degraded-count': section.degraded }">疑似降级 {{ section.degraded }}</span>
-            <span :class="{ 'quota-count': section.quota }">额度不足 {{ section.quota }}</span>
-          </summary>
+        <div :class="{ 'group-cards': groupedView }">
+        <details v-for="section in sections" :key="section.id" :open="!groupedView || !!taskGroup || !!search || (visibleTasks.length === 1 && sections.length === 1)">
+          <GroupSummary v-if="groupedView" :name="section.name" :total="section.rows.length" :degraded="section.degraded" :quota="section.quota" />
           <summary v-else>账号详情（{{ section.rows.length }}）</summary>
           <ul v-if="section.rows.length" class="monitor-accounts" :class="{ grouped: groupedView }">
             <li v-for="{ id, account, status, availability, record, result } in section.rows" :key="id">
               <div class="identity">
-                <AccountIdentity :account="account" :fallback="id" />
+                <AccountIdentity :account="dashboard.get(id)" :fallback="id" />
                 <small class="num">累计 {{ status?.total_runs || 0 }} / 今日 {{ status?.daily_runs || 0 }}</small>
               </div>
               <div class="account-col">
@@ -423,6 +432,7 @@ onMounted(load)
           </ul>
           <p v-else-if="!groupedView" class="muted">{{ task.state.settings.group_ids?.length ? '暂未同步到监控账号' : '尚未配置监控账号' }}</p>
         </details>
+        </div>
       </article>
     </div>
     <details class="question-preview"><summary>执行说明</summary><div class="help">
@@ -609,7 +619,7 @@ onMounted(load)
 .monitor-task button:not(.text-button), .status-segments button, .scope-mode button { padding: 5px 10px; font-size: 12.5px; min-height: 31px; }
 .task-info { gap: 4px 14px; margin-bottom: 10px; }
 .task-model { color: var(--text); font-weight: 600; }
-.monitor-task details + details { margin-top: 8px; }
+.filters + .group-tags { margin-top: 8px; }
 .monitor-accounts { list-style: none; padding: 0; margin: 5px 0 0; font-size: 13px; line-height: 1.4; }
 .monitor-accounts li {
   display: grid; align-items: center; gap: 8px 14px; padding: 10px 12px;

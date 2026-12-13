@@ -1,5 +1,15 @@
 import type { Account, AccountGroup } from './api'
 
+// ALL 是测试用的汇总组，只在看板隐藏，不能从任务配置或测试选择器移除
+export function isDashboardGroup(group: AccountGroup) {
+  return group.name !== 'ALL'
+}
+
+export function dashboardAccount(account: Account): Account {
+  if (account.groups.every(isDashboardGroup)) return account
+  return { ...account, groups: account.groups.filter(isDashboardGroup) }
+}
+
 export function groupsFor(accounts: Account[]): AccountGroup[] {
   const groups = new Map<string, AccountGroup>()
   for (const account of accounts) {
@@ -22,6 +32,8 @@ export function matchesAccount(account: Account | undefined, query: string) {
     .some(value => value?.toLowerCase().includes(search))
 }
 
+export const otherMembers = '其他账号'
+
 export interface GroupMember { id: string; account?: Account; degraded: boolean; quota: boolean }
 
 // 按账号 ID 计数而不是按探针次数。多组成员在每个所属组各计一次
@@ -33,8 +45,10 @@ export function groupMembers<T extends GroupMember>(members: T[], selectedIds?: 
     if (seen.has(member.id)) continue
     seen.add(member.id)
     const groups = member.account?.groups || []
-    const targets = selected ? groups.filter(g => g.enabled && selected.has(g.id)) : groups
-    const fallback = !member.account ? '已移除账号' : selected ? '待同步' : '未分组'
+    const matched = selected ? groups.filter(g => g.enabled && selected.has(g.id)) : groups
+    const targets = matched.filter(isDashboardGroup)
+    // 动态任务可能显式选了 ALL，只命中该组的成员仍需能查看状态和暂停
+    const fallback = !member.account ? '已移除账号' : !selected ? '未分组' : matched.length ? otherMembers : '待同步'
     for (const group of targets.length ? targets : [{ id: '', name: fallback, enabled: true }]) {
       const key = group.id ? `group:${group.id}` : fallback
       let bucket = buckets.get(key)
