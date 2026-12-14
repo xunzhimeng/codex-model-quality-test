@@ -1,31 +1,92 @@
+//! 校验单账号导出文件，为探针创建与该账号出站设置一致的客户端
 use crate::accounts;
-use gateway_plugin_sdk::client::HostClient;
+use gateway_plugin_sdk::{call::host::AuthRuntimeAccount, client::HostClient};
 use reqwest::{Client, Proxy, redirect::Policy};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::time::Duration;
 
-// 不实现Debug/Serialize，代理认证和令牌只存在于当前调用，不进入状态或诊断。
+const INCOMPATIBLE: &str = "宿主账号导出格式不兼容，请核对 CPR 和插件版本";
+
+// 只读取所需字段，不实现 Debug 或 Serialize，不保留其余凭据或 Cookie
 #[derive(Deserialize)]
 struct Export {
+    #[serde(default, deserialize_with = "file_version")]
+    version: Option<u32>,
     documents: Vec<Document>,
 }
+
+// 旧格式没有版本字段，显式 null 不能触发旧格式解析
+fn file_version<'de, D: Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 struct Document {
     provider: String,
-    document: Accounts,
+    document: Option<LegacyDocument>,
+    accounts: Option<Vec<Material>>,
 }
 #[derive(Deserialize)]
-struct Accounts {
+struct LegacyDocument {
     accounts: Vec<Material>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Material {
-    id: String,
-    access_token: Option<String>,
-    account_id: Option<String>,
+    id: Option<String>,
+    account_id: String,
+    user_id: Option<String>,
+    authentication_kind: Option<String>,
     outbound_proxy_url: Option<String>,
+    access_token: Option<String>,
+    credentials: Option<Credentials>,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Credentials {
+    schema_version: u32,
+    access_token: Option<String>,
+}
+
+impl Export {
+    fn selected(self, account: &AuthRuntimeAccount) -> Result<Material, &'static str> {
+        let [doc]: [Document; 1] = self
+            .documents
+            .try_into()
+            .map_err(|_| "单账号导出数量不匹配，未发送探针")?;
+        if doc.provider != "openai" {
+            return Err("账号导出来源不匹配，未发送探针");
+        }
+        let items = match (self.version, doc.document, doc.accounts) {
+            (None, Some(legacy), None) => legacy.accounts,
+            (Some(1), None, Some(items)) => items,
+            _ => return Err(INCOMPATIBLE),
+        };
+        let [mut item]: [Material; 1] = items
+            .try_into()
+            .map_err(|_| "单账号导出数量不匹配，未发送探针")?;
+        if Some(&item.account_id) != account.upstream_account_id.as_ref() {
+            return Err("账号导出ID不匹配，未发送探针");
+        }
+        if self.version.is_some() {
+            // CPR 3.65 的文件不含本地 ID，按单 ID 请求关联，同时校验上游账号与用户
+            if item.authentication_kind.as_deref() != Some("oauth")
+                || item.user_id != account.upstream_user_id
+            {
+                return Err("导出账号的认证类型或用户标识不匹配，未发送探针");
+            }
+            let credentials = item.credentials.take().ok_or(INCOMPATIBLE)?;
+            if credentials.schema_version != 2 || item.id.is_some() || item.access_token.is_some() {
+                return Err(INCOMPATIBLE);
+            }
+            item.access_token = credentials.access_token;
+        } else if item.id.as_deref() != Some(&account.account_id) || item.credentials.is_some() {
+            return Err("账号导出ID不匹配，未发送探针");
+        }
+        Ok(item)
+    }
+}
+
 pub struct Connection {
     pub client: Client,
     pub token: String,
@@ -35,11 +96,11 @@ pub struct Connection {
 
 pub async fn connection(
     host: &HostClient,
-    id: &str,
-    upstream_id: &str,
+    account: &AuthRuntimeAccount,
     proxy_required: bool,
 ) -> Result<Connection, String> {
-    // 导出合同以逗号分割ID；只接受内置账号的安全标识，禁止编码后变成多账号选择。
+    // 导出合同以逗号分割 ID，只接受内置账号的安全标识，禁止变成多账号选择
+    let id = &account.account_id;
     if id.is_empty()
         || id.len() > 128
         || !id
@@ -48,26 +109,20 @@ pub async fn connection(
     {
         return Err("账号标识不适用于单账号导出".into());
     }
-    let encoded = id;
-    let mut export: Export = accounts::admin(
+    if account
+        .upstream_account_id
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return Err("账号缺少上游标识".into());
+    }
+    let export: Export = accounts::admin(
         host,
-        format!(
-            "/api/admin/accounts/export?accountIds={encoded}&confirm=export_sensitive_accounts"
-        ),
+        format!("/api/admin/accounts/export?accountIds={id}&confirm=export_sensitive_accounts"),
         None,
     )
     .await?;
-    if export.documents.len() != 1 {
-        return Err("单账号导出数量不匹配，未发送探针".into());
-    }
-    let mut document = export.documents.pop().unwrap();
-    if document.provider != "openai" || document.document.accounts.len() != 1 {
-        return Err("账号导出来源不匹配，未发送探针".into());
-    }
-    let material = document.document.accounts.pop().unwrap();
-    if material.id != id || material.account_id.as_deref() != Some(upstream_id) {
-        return Err("账号导出ID不匹配，未发送探针".into());
-    }
+    let material = export.selected(account)?;
     let proxy = material.outbound_proxy_url.filter(|s| !s.trim().is_empty());
     // 脱敏目录声明了代理而敏感导出缺失时停止，不能把配置缺口解释成允许直连。
     if proxy_required && proxy.is_none() {
@@ -77,14 +132,10 @@ pub async fn connection(
         .access_token
         .filter(|s| !s.is_empty())
         .ok_or("账号导出缺少访问令牌")?;
-    let upstream_id = material
-        .account_id
-        .filter(|s| !s.is_empty())
-        .ok_or("账号导出缺少上游标识")?;
     Ok(Connection {
         client: client(proxy.as_deref())?,
         token,
-        upstream_id,
+        upstream_id: material.account_id,
         transport: if proxy.is_some() {
             "account_proxy"
         } else {

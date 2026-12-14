@@ -70,6 +70,9 @@ class Host:
         self.export_id='fixture-account'
         self.export_token='fixture-token-not-real'
         self.export_count=0
+        self.export_data=None
+        self.upstream_user_id=None
+        self.runtime_id='fixture-account'
         self.model_policy={'mode':'all','models':[]}
         self.client_profile={'originator':'Codex Desktop','codexVersion':'0.153.4','userAgent':'Codex Desktop/0.153.4 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.901.51231)'}
         self.profile_error=False
@@ -181,7 +184,7 @@ class Host:
         method=msg['method']; params=msg['params']; self.calls.append(method)
         # 解码后的业务JSON可超过64KiB；控制元数据上限由read_frame独立检查。
         result={}; payload=b''
-        account={'account_id':'fixture-account','provider_id':'openai','credential_revision':1,'name':'OpenAI 账号','email':'fixture@example.test','upstream_user_id':None,'upstream_account_id':'fixture-upstream','plan_type':'plus','authentication_kind':'oauth','enabled':self.account_enabled,'credential_state':'ready','has_refresh_token':False,'access_token_expires_at_ms':None,'next_refresh_at_ms':None}
+        account={'account_id':self.runtime_id,'provider_id':'openai','credential_revision':1,'name':'OpenAI 账号','email':'fixture@example.test','upstream_user_id':self.upstream_user_id,'upstream_account_id':'fixture-upstream','plan_type':'plus','authentication_kind':'oauth','enabled':self.account_enabled,'credential_state':'ready','has_refresh_token':False,'access_token_expires_at_ms':None,'next_refresh_at_ms':None}
         if method.startswith('host.auth.'):
             assert params=={}; request=json.loads(body)
             if method=='host.auth.list': payload=dump({'accounts':[account] if self.account_exists else [],'next_cursor':None})
@@ -283,7 +286,9 @@ class Host:
                 assert parse_qs(uri.query)=={'accountIds':['fixture-account'],'confirm':['export_sensitive_accounts']}
                 assert params['method']=='GET' and not body
                 self.export_count+=1
-                data={'documents':[{'provider':'openai','document':{'accounts':[{'id':self.export_id,'accessToken':self.export_token,'accountId':'fixture-upstream','outboundProxyUrl':self.proxy_url}]}}]}
+                data=self.export_data
+                if data is None:
+                    data={'documents':[{'provider':'openai','document':{'accounts':[{'id':self.export_id,'accessToken':self.export_token,'accountId':'fixture-upstream','outboundProxyUrl':self.proxy_url}]}}]}
             elif uri.path=='/api/admin/accounts/batch-update':
                 assert params['method']=='POST'
                 assert json.loads(body)=={'accountIds':['fixture-account'],'enabled':False}
@@ -1065,7 +1070,78 @@ class Integration(unittest.TestCase):
         self.assertIn('访问令牌无法用于请求头',record['detail'])
         self.assertEqual(self.monitor_snapshot()['total_runs'],1)
         self.assertEqual(self.host.export_count,1);self.assertEqual(self.host.proxy.connects,0)
+    def account_file(self):
+        # CPR 3.65 的内置账号文件没有本地 id，代理与 credentials 同层
+        account={'authenticationKind':'oauth','label':'本地别称','accountId':'fixture-upstream',
+                 'userId':self.host.upstream_user_id,'outboundProxyUrl':self.host.proxy_url,
+                 'credentials':{'schemaVersion':2,'accessToken':self.host.export_token,
+                                'refreshToken':None,'cookies':[{'name':'unused','value':'fixture-ignored'}]},
+                 'connection':{'transport':'prefer_websocket'}}
+        return {'version':1,'documents':[{'provider':'openai','accounts':[account]}]}
+    def test_account_file_manual_and_scheduled_use_selected_proxy(self):
+        self.host.ticket_second='ticket-first'
+        self.host.upstream_user_id='fixture-user-id'
+        self.host.export_data=self.account_file()
+        manual=self.run_request('fixture-file-manual','probe')[1]['record']
+        self.assertEqual(manual['status'],'healthy',manual['detail'])
+        self.host.upstream_user_id=None
+        self.host.export_data=self.account_file()
+        self.configure_monitor();self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        scheduled=self.host.states['history']['value']['records'][-1]
+        self.assertEqual(scheduled['metrics']['source'],'scheduled')
+        for record in [manual,scheduled]:
+            self.assertEqual(record['status'],'healthy')
+            self.assertEqual(record['metrics']['transport'],'account_proxy')
+            self.assertEqual(len(record['metrics']['rounds']),2)
+        self.assertEqual(self.host.export_count,2);self.assertEqual(self.host.proxy.connects,4)
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+        self.assertNotIn('cookie',self.host.http[0]);self.assertNotIn('cookie',self.host.http[2])
+        for value in [self.host.export_token,self.host.proxy.url,'fixture-ignored','fixture-user-id']:
+            self.assertNotIn(value,dump([self.host.states,manual]).decode())
+    def test_account_file_invalid_shape_or_identity_never_sends_probe(self):
+        self.host.upstream_user_id='fixture-user-id'
+        for idx,(field,value) in enumerate([
+            ('version',2),('version',None),('schemaVersion',1),('schemaVersion','fixture-ignored'),
+            ('provider','other'),('authenticationKind','siwc'),('userId','other'),('userId',None),
+            ('accountId','other'),('accountId',None),('id','wrong'),('accessToken',''),
+            ('extra_account',True),('extra_document',True),('mixed',True),('no_version',True),
+            ('outboundProxyUrl','invalid-proxy'),('outboundProxyUrl',None),
+        ]):
+            with self.subTest(field=field,value=value):
+                data=self.account_file();doc=data['documents'][0];item=doc['accounts'][0]
+                if field=='version':data[field]=value
+                elif field=='no_version':del data['version']
+                elif field=='provider':doc[field]=value
+                elif field in ('accessToken','schemaVersion'):item['credentials'][field]=value
+                elif field=='extra_account':doc['accounts'].append(item)
+                elif field=='extra_document':data['documents'].append(doc)
+                elif field=='mixed':doc['document']={'accounts':[item]}
+                else:item[field]=value
+                # 缺代理用无效测试头兜住网络出口，断言仍必须在代理校验处拒绝
+                if field=='outboundProxyUrl':item['credentials']['accessToken']='invalid\ntoken'
+                self.host.export_data=data
+                result=self.run_request(f'fixture-file-invalid-{idx}','probe')[1]['record']
+                self.assertEqual(result['status'],'inconclusive')
+                self.assertEqual(result['metrics']['failure']['kind'],'preparation')
+                self.assertEqual(result['metrics']['rounds'],[])
+                if field=='outboundProxyUrl':self.assertIn('代理',result['detail'])
+                if field in ('version','schemaVersion','no_version','mixed'):self.assertIn('版本',result['detail'])
+                self.assertNotIn('fixture-ignored',dump(result).decode())
+        self.assertEqual(self.host.proxy.connects,0)
+        for secret in [self.host.export_token,self.host.proxy.url,'fixture-ignored']:
+            self.assertNotIn(secret,dump(self.host.states).decode())
+    def test_account_file_without_proxy_uses_direct_preparation(self):
+        self.host.proxy_configured=False;self.host.export_token='invalid\ntoken'
+        self.host.export_data=self.account_file()
+        del self.host.export_data['documents'][0]['accounts'][0]['outboundProxyUrl']
+        record=self.run_request('fixture-file-direct','probe')[1]['record']
+        self.assertIn('访问令牌无法用于请求头',record['detail'])
+        self.assertEqual(self.host.proxy.connects,0)
     def test_export_only_selected_id_and_rejects_mismatch(self):
+        self.host.runtime_id='other-account'
+        status,_=self.run_request('fixture-runtime-mismatch','probe')
+        self.assertEqual(status,400);self.assertEqual(self.host.export_count,0)
+        self.host.runtime_id='fixture-account'
         self.host.export_id='other-account'
         r=self.run_request('fixture-export-mismatch','probe')[1]['record']
         self.assertEqual(r['status'],'inconclusive');self.assertEqual(self.host.proxy.connects,0)

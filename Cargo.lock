@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "model-quality-test"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "gateway-plugin-sdk",
  "reqwest",

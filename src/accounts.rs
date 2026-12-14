@@ -108,8 +108,8 @@ pub async fn admin<T: DeserializeOwned>(
                 bytes.extend(data);
             }
         }
-        let envelope: Envelope<T> =
-            serde_json::from_slice(&bytes).map_err(|_| "宿主账号响应格式无效")?;
+        let envelope: Envelope<T> = serde_json::from_slice(&bytes)
+            .map_err(|_| "宿主账号响应格式无效，请核对 CPR 和插件版本")?;
         if envelope.code != 200 {
             return Err("宿主账号操作未成功".into());
         }

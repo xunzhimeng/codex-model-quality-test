@@ -389,6 +389,9 @@ impl App {
             },
         )
         .await?;
+        if account.account_id != request.account_id {
+            return Err("宿主返回的账号与所选账号不匹配，未执行测试".into());
+        }
         if !account.enabled {
             return Err("账号已停用".into());
         }

@@ -1,3 +1,4 @@
+//! 执行两轮门票探针并生成脱敏的判定和重试详情
 use crate::{proxy_transport, store::now_ms};
 use gateway_plugin_sdk::{
     call::{host::AuthRuntimeAccount, services::settings::PreviewClientProfile},
@@ -240,16 +241,7 @@ async fn prepare(
         .await
         .map_err(|_| "宿主OpenAI客户端身份读取失败，未发送探针")?;
     let mut headers = identity_headers(&profile)?;
-    let connection = proxy_transport::connection(
-        host,
-        &account.account_id,
-        account
-            .upstream_account_id
-            .as_deref()
-            .ok_or("账号缺少上游标识")?,
-        proxy_required,
-    )
-    .await?;
+    let connection = proxy_transport::connection(host, account, proxy_required).await?;
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", connection.token))
         .map_err(|_| "账号访问令牌无法用于请求头，未发送探针")?;
     authorization.set_sensitive(true);
