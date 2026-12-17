@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { request, type Account, type Catalog, type History, type HistoryDeleteResult, type Question, type TestRecord } from './api'
 import { csvCell, runAccountQueue } from './queue'
-import { defaultKey, useModels } from './models'
+import { availableKey, defaultKey, internalChannel, useModels } from './models'
 import GroupTags from './GroupTags.vue'
 import { showDialog } from './dialog'
 import { resultView } from './result'
@@ -30,15 +30,27 @@ const groups = computed(() => groupsFor(listedAccounts.value))
 const records = ref<TestRecord[]>([]), evicted = ref(0), historyVersion = ref<number | null>(null)
 const error = ref(''), notice = ref(''), loading = ref(false), historyError = ref('')
 const mode = ref<'probe' | 'question'>('probe'), selectedAccounts = ref<string[]>([]), selectedQuestions = ref<string[]>([])
-const key = ref(''), model = ref(''), effort = ref('medium'), concurrency = ref(2)
+const key = ref<string | null>(), model = ref(''), effort = ref('medium'), concurrency = ref(2)
 const retestModel = ref('')
-const { models, modelsLoading, modelsError, loadModels: fetchModels } = useModels(() => key.value, model)
+const internalProbe = computed(() => mode.value === 'probe' && key.value === null)
+const activeKey = computed(() => availableKey(catalog.value.keys, key.value))
+const { models, modelsLoading, modelsError, loadModels: fetchModels } = useModels(() => activeKey.value, model)
 async function loadModels(refresh = false) {
   await fetchModels(refresh)
   // 原模型不在当前 Key 目录时留空，避免把其他模型的测试当作复测
-  if (retestModel.value && !modelsLoading.value && !modelsError.value) {
-    model.value = models.value.includes(retestModel.value) ? retestModel.value : ''
+  if (mode.value === 'probe' && retestModel.value && !modelsLoading.value && !modelsError.value) {
+    model.value = internalProbe.value || models.value.includes(retestModel.value) ? retestModel.value : ''
   }
+}
+function changeKey() {
+  if (internalProbe.value) model.value = retestModel.value
+  void loadModels()
+}
+function changeMode(next: 'probe' | 'question') {
+  if (next === mode.value) return
+  mode.value = next
+  reconcileSelection()
+  void loadModels()
 }
 const running = ref(false), stopping = ref(false), completed = ref(0), total = ref(0), batchId = ref('')
 const current = ref<TestRecord | null>(null), dialog = ref<HTMLDialogElement | null>(null)
@@ -51,7 +63,7 @@ const search = ref(''), groupId = ref(''), recordMode = ref(''), page = ref(1)
 const pageSize = 12
 const selectedQuestion = computed(() => catalog.value.questions.find(q => q.id === selectedQuestions.value[0]))
 const planned = computed(() => selectedAccounts.value.length * (mode.value === 'probe' ? 1 : selectedQuestions.value.length))
-const validModel = computed(() => !!key.value && models.value.includes(model.value) && !modelsLoading.value)
+const validModel = computed(() => internalProbe.value ? !!model.value.trim() : !!activeKey.value && models.value.includes(model.value) && !modelsLoading.value)
 const displayedRecords = computed(() => {
   if (tab.value === 'new') return records.value.filter(r => r.batch_id === batchId.value)
   const query = search.value.trim().toLowerCase()
@@ -187,9 +199,7 @@ async function refreshCatalog() {
   reconcileSelection()
   const ids = data.questions.map(q => q.id)
   selectedQuestions.value = firstLoad ? ids : selectedQuestions.value.filter(id => ids.includes(id))
-  if (!data.keys.some(k => k.id === key.value && k.enabled)) {
-    key.value = defaultKey(data.keys) || data.keys.find(k => k.enabled)?.id || ''
-  }
+  if (key.value === undefined) key.value = defaultKey(data.keys)
   if (groupId.value && groupId.value !== 'ungrouped' && !groups.value.some(g => g.id === groupId.value)) groupId.value = ''
 }
 async function reload() {
@@ -315,12 +325,12 @@ onMounted(reload)
     <section v-else-if="tab === 'new'" class="panel">
       <div class="section-head">
         <nav class="segments" aria-label="测试类型">
-          <button :class="{ active: mode === 'probe' }" :aria-pressed="mode === 'probe'" :disabled="running" @click="mode = 'probe'; reconcileSelection()">探针测试</button>
-          <button :class="{ active: mode === 'question' }" :aria-pressed="mode === 'question'" :disabled="running" @click="mode = 'question'">题目测试</button>
+          <button :class="{ active: mode === 'probe' }" :aria-pressed="mode === 'probe'" :disabled="running" @click="changeMode('probe')">探针测试</button>
+          <button :class="{ active: mode === 'question' }" :aria-pressed="mode === 'question'" :disabled="running" @click="changeMode('question')">题目测试</button>
         </nav>
         <details><summary>测试说明</summary>
           <div class="help">
-            <template v-if="mode === 'probe'">仅适用于 OpenAI OAuth，令牌须在宿主刷新<br>首轮门票加路由 Cookie 续接，返回不同门票标记为疑似降级，不代表官方质量判定<br>仅重试临时故障，含初次最多3次，总计最多90秒，每次最多30秒<br>Key 限定账号和模型范围，探针模型使用实际上游名称，不计入 Key 账单</template>
+            <template v-if="mode === 'probe'">仅适用于 OpenAI OAuth，令牌须在宿主刷新<br>首轮门票加路由 Cookie 续接，返回不同门票标记为疑似降级，不代表官方质量判定<br>仅重试临时故障，含初次最多3次，总计最多90秒，每次最多30秒<br>探针模型使用实际上游名称，绑定 Key 时按 Key 限定账号和模型范围</template>
             <template v-else>严格比较标准答案，仅忽略首尾空白和包裹整个答案的 Markdown 标记<br>调用失败不计为答错，单次答错不等于账号降级<br>题目测试通过宿主Key权限、租约与计费链，不自动重试</template>
             <br>不同账号可并行，同账号串行，关闭页面后停止发送后续任务
           </div>
@@ -328,18 +338,25 @@ onMounted(reload)
       </div>
       <fieldset :disabled="running || loading">
         <div class="form-grid run-settings">
-          <label>客户端 Key<select v-model="key" aria-label="客户端Key" @change="loadModels()"><option value="">请选择</option><option v-for="k in catalog.keys.filter(k => k.enabled)" :key="k.id" :value="k.id">{{ k.name || k.id }}</option></select></label>
-          <label>模型<select v-model="model" aria-label="模型" :disabled="modelsLoading || !models.length" @change="retestModel = ''">
+          <label>客户端 Key<select v-model="key" aria-label="客户端Key" @change="changeKey">
+            <option v-if="mode === 'probe'" :value="null">{{ internalChannel }}</option>
+            <option v-else disabled :value="null">请选择 Key</option>
+            <option v-if="key && activeKey === undefined" disabled :value="key">原 Key 不可用，请重新选择</option>
+            <option v-for="k in catalog.keys.filter(k => k.enabled)" :key="k.id" :value="k.id">{{ k.name || k.id }}</option>
+          </select></label>
+          <label v-if="internalProbe">模型<input v-model="model" aria-label="模型" placeholder="输入实际上游模型名" @input="retestModel = ''"></label>
+          <label v-else>模型<select v-model="model" aria-label="模型" :disabled="modelsLoading || !models.length" @change="retestModel = ''">
             <option v-if="retestModel && !model && models.length" value="" disabled>请选择模型</option>
             <option v-if="!models.length" :value="modelsError ? model : ''">{{ modelsLoading ? '加载中' : modelsError ? '加载失败' : key ? '暂无可见模型' : '请先选择 Key' }}</option>
             <option v-for="name in models" :key="name" :value="name">{{ name }}</option></select>
-            <small v-if="retestModel && !model && !modelsLoading && !modelsError" role="alert">当前 Key 看不到 {{ retestModel }}，请切换 Key 或另选模型</small>
+            <small v-if="mode === 'probe' && retestModel && !model && !modelsLoading && !modelsError" role="alert">当前 Key 看不到 {{ retestModel }}，请切换 Key 或另选模型</small>
             <small v-if="modelsError" role="alert">{{ modelsError }} <button class="text-button" type="button" @click="loadModels(true)">重试</button></small>
           </label>
           <label v-if="mode === 'question'">思考强度<select v-model="effort"><option value="default">默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="max">最高</option></select></label>
           <label>并行账号数<select v-model="concurrency"><option v-for="n in 4" :key="n" :value="n">{{ n }}</option></select></label>
         </div>
-        <p v-if="mode === 'probe'" class="muted field-hint">未配置代理时服务器直连，已配置代理时固定使用账号代理，失败不回退直连</p>
+        <p v-if="internalProbe" class="muted field-hint">通过宿主指定账号，请填写实际上游模型名</p>
+        <p v-else-if="mode === 'probe'" class="muted field-hint">未配置代理时服务器直连，已配置代理时固定使用账号代理，失败不回退直连</p>
         <p v-else class="muted field-hint">题目测试会使用所选 Key 的额度</p>
         <AccountPicker v-model="selectedAccounts" :accounts="catalog.accounts" :mode="mode" />
         <template v-if="mode === 'question'">

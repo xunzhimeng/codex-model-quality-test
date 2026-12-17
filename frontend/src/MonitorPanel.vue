@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { request, type Account, type AccountGroup, type Key, type TestRecord } from './api'
 import { isQuotaFailure, resultView } from './result'
-import { defaultKey, useModels } from './models'
+import { availableKey, defaultKey, internalChannel, useModels } from './models'
 import { dashboardAccount, groupMembers, groupsFor, inGroup, isDashboardGroup, matchesAccount, otherMembers } from './directory'
 import GroupSummary from './GroupSummary.vue'
 import GroupTags from './GroupTags.vue'
@@ -11,7 +11,7 @@ import AccountIdentity from './AccountIdentity.vue'
 import AccountPicker from './AccountPicker.vue'
 interface Settings { scheduled: boolean; auto_disable: boolean; interval_minutes: number; model: string; client_key_id: string | null; account_ids: string[]; group_ids?: string[]; excluded_account_ids?: string[]; daily_max: number; quiet_hours: { start: string; end: string } | null; degradation_policy: 'confirm' | 'immediate'; confirmation_delay_seconds: number; idle_backoff: boolean }
 interface Status { next_due_ms: number; streak: number; last_status: string; last_checked_ms: number | null; action: string; action_detail: string; paused: boolean; total_runs: number; daily_runs: number; confirm_due_ms: number | null; idle_deferred_since_ms?: number | null; idle_backoff_level?: number; quota_wait?: { since_ms: number } | null; last_result?: TestRecord | null }
-interface State { generation: string; settings: Settings; accounts: Record<string, Status>; last_tick_ms: number | null; last_error: string | null; group_error?: string | null; paused: boolean; control_revision: number }
+interface State { probe_version: number; generation: string; settings: Settings; accounts: Record<string, Status>; last_tick_ms: number | null; last_error: string | null; group_error?: string | null; paused: boolean; control_revision: number }
 interface Task { id: string; name: string; state: State; availability: Record<string, { status: string; next_allowed_ms: number | null }>; total_runs: number; daily_runs: number }
 interface Snapshot { tasks: Task[]; defaults: Settings; total_runs: number; daily_runs: number; timezone: string; now_ms: number; control_revision: number }
 const props = defineProps<{ accounts: Account[]; keys: Key[]; catalogLoading: boolean }>()
@@ -30,7 +30,12 @@ const statuses = ['全部', '运行中', '已暂停', '未启用', '同步异常
 const selectedStatus = ref<typeof statuses[number]>('全部')
 let previousFocus: HTMLElement | null = null
 const quietEnabled = computed({ get: () => !!settings.value?.quiet_hours, set: enabled => { if (settings.value) settings.value.quiet_hours = enabled ? { start: '23:00', end: '07:00' } : null } })
-const { models, modelsLoading, modelsError, loadModels } = useModels(() => settings.value?.client_key_id || null, computed({ get: () => settings.value?.model || '', set: value => { if (settings.value) settings.value.model = value } }))
+const activeKey = computed(() => availableKey(props.keys, settings.value?.client_key_id))
+const { models, modelsLoading, modelsError, loadModels } = useModels(() => activeKey.value, computed({ get: () => settings.value?.model || '', set: value => { if (settings.value) settings.value.model = value } }))
+function changeKey() {
+  if (settings.value?.client_key_id === null) settings.value.model = ''
+  void loadModels()
+}
 const accountsById = computed(() => new Map(props.accounts.map(account => [account.id, account])))
 const dashboard = computed(() => new Map(props.accounts.map(account => [account.id, dashboardAccount(account)])))
 const keyNames = computed(() => new Map(props.keys.map(key => [key.id, key.name || '未命名'])))
@@ -232,11 +237,15 @@ async function load() {
   }
   catch (e) { error.value = failure(e) } finally { busy.value = false }
 }
+function needsChannel(task: Task) {
+  return task.state.probe_version < 3 && task.state.settings.client_key_id === null
+}
 function adopt(task: Task | null) {
   if (!snapshot.value) return
   editingId.value = task?.id || null; editGeneration.value = task?.state.generation || null
   taskName.value = task?.name || ''; settings.value = copySettings(task?.state.settings || snapshot.value.defaults)
-  if (!task) settings.value.client_key_id = defaultKey(props.keys) ?? null
+  if (!task) settings.value.client_key_id = defaultKey(props.keys)
+  else if (needsChannel(task)) settings.value.client_key_id = ''
   editorError.value = ''
   void selectMode(!!settings.value.group_ids.length)
 }
@@ -284,6 +293,8 @@ async function save() {
   if (groupBlocked.value) return
   if (!byGroup.value && value.account_ids.length > limit) { editorError.value = `每个任务最多选择${limit}个账号`; return }
   if (modelsLoading.value) { editorError.value = '模型目录正在加载，请稍后保存'; return }
+  if (activeKey.value === undefined) { editorError.value = '原 Key 不可用，请重新选择通道'; return }
+  if (!value.model.trim() || (activeKey.value && !models.value.includes(value.model))) { editorError.value = '请填写或选择有效模型'; return }
   busy.value = true; error.value = ''; notice.value = ''
   try {
     snapshot.value = await request<Snapshot>('monitor', { task_id: editingId.value, name: taskName.value.trim(), settings: copySettings(value, byGroup.value), expected_generation: editGeneration.value })
@@ -316,6 +327,11 @@ async function deleteTask() {
 async function toggleScheduled(task: Task) {
   if (busy.value) return
   const value = copySettings(task.state.settings)
+  if (!value.scheduled && needsChannel(task)) { error.value = '请先编辑旧任务，选择探针通道后再启用'; return }
+  if (value.client_key_id === undefined || (!value.scheduled && availableKey(props.keys, value.client_key_id) === undefined)) {
+    error.value = '原 Key 不可用，请编辑任务并重新选择通道'
+    return
+  }
   value.scheduled = !value.scheduled
   if (!value.scheduled) value.auto_disable = false
   busy.value = true; error.value = ''; notice.value = ''
@@ -386,7 +402,9 @@ onMounted(load)
         </div>
         <div class="inline muted task-info num">
           <span class="task-model">{{ task.state.settings.model || '未选模型' }}</span>
-          <span v-if="task.state.settings.client_key_id">任务 Key：{{ keyNames.get(task.state.settings.client_key_id) || (catalogLoading ? '加载中' : '名称不可用') }}</span>
+          <span v-if="needsChannel(task)">请编辑任务选择探针通道</span>
+          <span v-else-if="task.state.settings.client_key_id === null">{{ internalChannel }}</span>
+          <span v-else>任务 Key：{{ keyNames.get(task.state.settings.client_key_id) || (catalogLoading ? '加载中' : '名称不可用') }}</span>
           <span v-if="task.state.settings.group_ids?.length">按分组 · {{ task.state.settings.group_ids.length }} 个分组 · 上次同步 {{ task.state.settings.account_ids.length }} 个账号</span>
           <span v-else>固定账号 · {{ task.state.settings.account_ids.length }} 个账号</span>
           <span>每 {{ task.state.settings.interval_minutes }} 分钟{{ task.state.settings.idle_backoff ? `（空闲最高 ${task.state.settings.interval_minutes * 8} 分钟）` : '' }}</span>
@@ -444,7 +462,7 @@ onMounted(load)
       <p>按分组监控时，后台维护会同步成员变化，排除账号不参与检测，实际成员超过 50 个时停止该任务检测</p>
       <p>暂停或保存会清空确认链，不撤回已发请求，继续后按间隔执行，关闭任务同时关闭自动停用</p>
       <p>仅疑似降级按策略停用，超时或错误不触发停用，停用影响宿主账号且不会自动恢复，未确认动作需在账号管理核对</p>
-      <p>未配置代理时服务器直连，已配置则固定走账号代理，失败不回退，Key仅限定范围不计账单，令牌需在宿主刷新</p>
+      <p>内部通道由宿主指定账号，绑定 Key 时按 Key 限定范围。未配置代理时服务器直连，已配置则固定走账号代理，失败不回退，令牌需在宿主刷新</p>
     </div></details>
   </section>
 
@@ -452,7 +470,7 @@ onMounted(load)
     <template v-if="deletingTask">
       <div class="section-head"><strong id="monitor-delete-title">删除监控任务</strong></div>
       <p id="monitor-delete-description">确认删除「{{ deletingTask.name }}」及其次数统计和处置明细？测试历史保留，不改变账号启用状态。此操作不可撤销。</p>
-      <p class="muted">执行中或隔离中的测试、未确认停用动作会阻止删除，请先暂停并核对状态。</p>
+      <p class="muted">测试在途、隔离中或有待确认的停用动作时不可删除。若停用结果未确认，仅当宿主确认对应账号已删除时才能删除任务。</p>
       <div v-if="deleteError" role="alert" class="alert error">{{ deleteError }}</div>
       <div class="runbar"><span></span><div class="inline"><button :disabled="busy" @click="deleteDialog?.close()">取消</button><button class="danger" :disabled="busy" @click="deleteTask">{{ busy ? '删除中' : '确认删除' }}</button></div></div>
     </template>
@@ -466,8 +484,14 @@ onMounted(load)
           <section class="editor-section">
             <label>任务名称<input v-model="taskName" required autofocus aria-label="任务名称"></label>
             <div class="form-grid model-grid">
-              <label>监控客户端Key<select v-model="settings.client_key_id" aria-label="监控客户端Key" @change="loadModels()"><option :value="null">请选择</option><option v-for="key in props.keys.filter(k => k.enabled || k.id === settings?.client_key_id)" :key="key.id" :value="key.id">{{ key.name || key.id }}{{ key.enabled ? '' : '（已停用）' }}</option></select></label>
-              <label>监控模型<select v-model="settings.model" aria-label="监控模型" :disabled="modelsLoading || !models.length"><option v-if="!models.length" :value="modelsError ? settings.model : ''">{{ modelsLoading ? '正在加载可见模型' : modelsError ? settings.model || '模型加载失败' : settings.client_key_id ? '暂无可见模型' : '请先选择Key' }}</option><option v-for="model in models" :key="model" :value="model">{{ model }}</option></select><small v-if="modelsError" role="alert">模型加载失败 {{ modelsError }} <button class="text-button" type="button" @click="loadModels(true)">重试</button></small><small v-else-if="settings.client_key_id && !modelsLoading && !models.length">所选Key暂无可见模型，请在宿主检查模型范围</small></label>
+              <label>监控客户端Key<select v-model="settings.client_key_id" aria-label="监控客户端Key" @change="changeKey">
+                <option :value="null">{{ internalChannel }}</option>
+                <option v-if="activeKey === undefined" disabled :value="settings.client_key_id">{{ settings.client_key_id === '' ? '请选择探针通道' : '原 Key 不可用，请重新选择' }}</option>
+                <option v-for="key in props.keys.filter(k => k.enabled)" :key="key.id" :value="key.id">{{ key.name || key.id }}</option>
+              </select></label>
+              <label v-if="settings.client_key_id === null">监控模型<input v-model.trim="settings.model" aria-label="监控模型" placeholder="输入实际上游模型名"></label>
+              <label v-else-if="activeKey === undefined">监控模型<input disabled :value="settings.model" aria-label="监控模型"></label>
+              <label v-else>监控模型<select v-model="settings.model" aria-label="监控模型" :disabled="modelsLoading || !models.length"><option v-if="!models.length" :value="modelsError ? settings.model : ''">{{ modelsLoading ? '正在加载可见模型' : modelsError ? settings.model || '模型加载失败' : settings.client_key_id ? '暂无可见模型' : '请先选择Key' }}</option><option v-for="model in models" :key="model" :value="model">{{ model }}</option></select><small v-if="modelsError" role="alert">模型加载失败 {{ modelsError }} <button class="text-button" type="button" @click="loadModels(true)">重试</button></small><small v-else-if="settings.client_key_id && !modelsLoading && !models.length">所选Key暂无可见模型，请在宿主检查模型范围</small></label>
             </div>
           </section>
 

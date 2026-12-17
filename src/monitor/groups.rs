@@ -32,28 +32,60 @@ impl Settings {
     }
 }
 
-impl State {
-    fn replace_members(&mut self, members: Vec<String>, now: u64) {
-        for id in &self.settings.account_ids {
-            if !members.contains(id)
-                && let Some(status) = self.accounts.get_mut(id)
+// 存储和容量预检使用同一份紧凑表示；管理页仍从 State 输出完整字段
+pub(super) fn stored_state<S: serde::Serializer>(
+    state: &State,
+    output: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::{Serialize, ser::Error};
+    if state.accounts.len() == state.settings.account_ids.len() {
+        return state.serialize(output);
+    }
+    let mut value = serde_json::to_value(state).map_err(S::Error::custom)?;
+    let defaults =
+        serde_json::to_value(super::AccountState::default()).map_err(S::Error::custom)?;
+    if let Some(accounts) = value["accounts"].as_object_mut() {
+        for (id, status) in accounts {
+            if !state.settings.account_ids.contains(id)
+                && let Some(fields) = status.as_object_mut()
             {
-                status.reset_confirmation();
-                status.reset_idle_backoff();
-                // 未执行过的临时成员不占用长期容量，手动暂停和审计信息始终保留
-                if status.active.is_none()
-                    && !status.paused
-                    && status.total_runs == 0
-                    && status.daily_runs == 0
-                    && status.action.is_empty()
-                    && status.action_detail.is_empty()
-                    && status.last_status.is_empty()
-                    && status.last_record_id.is_empty()
-                {
-                    self.accounts.remove(id);
-                }
+                fields.retain(|field, val| defaults.get(field) != Some(val));
             }
         }
+    }
+    value.serialize(output)
+}
+
+impl State {
+    // 对旧状态也按上次成功同步的名单清理，不因目录查询失败把成员当作离组
+    pub(super) fn prune_removed(&mut self) {
+        self.accounts.retain(|id, status| {
+            if self.settings.account_ids.contains(id) {
+                return true;
+            }
+            status.reset_confirmation();
+            status.reset_idle_backoff();
+            if status.active.is_some()
+                || !status.action.is_empty()
+                || !status.action_detail.is_empty()
+            {
+                return true;
+            }
+            // 详情仍在独立历史中；重入只需要计数、暂停状态和额度等待期限
+            status.last_record_id.clear();
+            status.last_status.clear();
+            status.last_checked_ms = None;
+            if status.quota_wait.is_none() {
+                status.next_due_ms = 0;
+            }
+            status.paused
+                || status.total_runs != 0
+                || status.daily_runs != 0
+                || status.quota_wait.is_some()
+        });
+    }
+
+    fn replace_members(&mut self, members: Vec<String>, now: u64) {
         for id in &members {
             if !self.settings.account_ids.contains(id) {
                 let status = self.accounts.entry(id.clone()).or_default();
@@ -63,6 +95,7 @@ impl State {
             }
         }
         self.settings.account_ids = members;
+        self.prune_removed();
         self.control_revision = self.control_revision.saturating_add(1);
     }
 }

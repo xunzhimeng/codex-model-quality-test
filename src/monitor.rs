@@ -111,7 +111,7 @@ pub struct Settings {
     pub auto_disable: bool,
     pub interval_minutes: u32,
     pub model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::key_scope::optional_key")]
     pub client_key_id: Option<String>,
     pub account_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,14 +171,6 @@ impl Settings {
             || self.model.bytes().any(|b| b.is_ascii_control())
         {
             return Err("探针模型无效".into());
-        }
-        if self.scheduled
-            && self
-                .client_key_id
-                .as_ref()
-                .is_none_or(|id| id.trim().is_empty() || id.len() > 128)
-        {
-            return Err("启用监控须选择客户端Key".into());
         }
         if self.scheduled && self.group_ids.is_empty() && self.account_ids.is_empty() {
             return Err("启用监控须选择账号或分组".into());
@@ -360,6 +352,7 @@ pub struct Delete {
 pub struct Task {
     pub id: String,
     pub name: String,
+    #[serde(serialize_with = "groups::stored_state")]
     pub state: State,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -552,10 +545,22 @@ impl Monitor {
             ));
         }
         if value.get("tasks_version").is_some() {
-            let registry: Registry =
+            let mut registry: Registry =
                 serde_json::from_value(value).map_err(|_| "监控任务状态无法读取")?;
             if registry.tasks_version != 1 {
                 return Err("监控任务状态版本不支持".into());
+            }
+            for task in &mut registry.tasks {
+                let state = &mut task.state;
+                state.prune_removed();
+                // 旧任务缺少 Key 不是用户主动选择内部通道，必须重新保存才能继续执行
+                if state.probe_version < 3
+                    && state.settings.scheduled
+                    && state.settings.client_key_id.is_none()
+                {
+                    state.paused = true;
+                    state.last_error = Some("旧任务未绑定 Key，请选择探针通道并重新保存".into());
+                }
             }
             return Ok((registry, version));
         }
@@ -678,11 +683,7 @@ impl Monitor {
         if request.settings.scheduled {
             let scope = crate::key_scope::Scope::load(
                 host,
-                request
-                    .settings
-                    .client_key_id
-                    .as_deref()
-                    .unwrap_or_default(),
+                request.settings.client_key_id.as_deref(),
                 &request.settings.model,
             )
             .await?;
@@ -714,6 +715,9 @@ impl Monitor {
                         },
                     )
                     .await?;
+                if &account.account_id != id {
+                    return Err("宿主返回的账号与所选账号不匹配".into());
+                }
                 if account.provider_id != "openai" || account.authentication_kind != "oauth" {
                     return Err("监控仅支持OpenAI OAuth账号".into());
                 }
@@ -760,7 +764,15 @@ impl Monitor {
             return Err("监控设置已变化，请刷新后再保存".into());
         }
         task.name = request.name.trim().into();
-        state.probe_version = 2;
+        // 旧无 Key 任务仅关闭时不替用户确认内部通道
+        let closing_legacy = state.probe_version < 3
+            && state.settings.scheduled
+            && state.settings.client_key_id.is_none()
+            && !request.settings.scheduled
+            && request.settings.client_key_id.is_none();
+        if !closing_legacy {
+            state.probe_version = 3;
+        }
         let same_target = state.settings.client_key_id == request.settings.client_key_id
             && state.settings.model == request.settings.model;
         state.settings = request.settings;
@@ -784,6 +796,7 @@ impl Monitor {
                 .or_default()
                 .schedule_regular(now, state.settings.interval_minutes);
         }
+        state.prune_removed();
         registry.control_revision = registry.control_revision.saturating_add(1);
         if let Err(error) = registry.validate_capacity()
             && !(request.task_id.is_some()
@@ -822,14 +835,37 @@ impl Monitor {
         if state
             .accounts
             .values()
-            .any(|status| matches!(status.action.as_str(), "pending" | "unconfirmed"))
+            .any(|status| status.action == "pending")
         {
-            return Err("任务存在未确认停用动作，暂不可删除，以免丢失安全审计或重复停用".into());
+            return Err("任务存在未确认停用动作，请等待处置完成再删除".into());
         }
+        // 宿主查询不占用监控锁。重新加锁后检查整个状态版本，避免覆盖核实期间的新任务或预约
+        let guard = if state
+            .accounts
+            .values()
+            .any(|status| status.action == "unconfirmed")
+        {
+            drop(_guard);
+            for (id, status) in &state.accounts {
+                if status.action == "unconfirmed" && !accounts::confirmed_missing(host, id).await {
+                    return Err(
+                        "任务存在未确认停用动作，账号仍存在或无法确认已删除，暂不可删除任务".into(),
+                    );
+                }
+            }
+            let guard = self.lock.lock().await;
+            let (_, current) = self.load(host).await?;
+            if version != current {
+                return Err("核实期间监控任务已变化，请刷新后再删除".into());
+            }
+            guard
+        } else {
+            _guard
+        };
         registry.tasks.remove(index);
         registry.control_revision = registry.control_revision.saturating_add(1);
         self.persist(host, &registry, version).await?;
-        drop(_guard);
+        drop(guard);
         self.snapshot(host).await
     }
     pub async fn control(&self, host: &HostClient, request: Control) -> Result<Value, String> {
@@ -857,6 +893,9 @@ impl Monitor {
             }
             let state = &mut task.state;
             if !request.paused && state.settings.scheduled {
+                if state.probe_version < 3 && state.settings.client_key_id.is_none() {
+                    return Err("旧任务未绑定 Key，请选择探针通道并重新保存".into());
+                }
                 state.settings.validate()?;
             }
             let ids = if let Some(id) = &request.account_id {

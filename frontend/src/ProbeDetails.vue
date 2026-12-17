@@ -14,7 +14,8 @@ function action(value?: string) { return ({ disabled: '账号已自动停用', p
     <div class="probe-meta">
       <p class="muted">来源：{{ metrics.source === 'scheduled' ? '后台定时探针' : '手动探针' }}{{ metrics.monitor?.confirmation ? '（确认复测）' : metrics.quota_recheck ? '（额度复测）' : metrics.idle_wakeup ? '（空闲唤醒）' : '' }} · 门票与Cookie只展示存在性和长度，不保存原文</p>
       <p v-if="metrics.monitor?.task_name" class="muted">监控任务：{{ metrics.monitor.task_name }}</p>
-      <p v-if="metrics.transport === 'direct'" class="muted">网络路径：服务器直连 · Key仅限定范围，不计入账单</p>
+      <p v-if="metrics.transport === 'host_account'" class="muted">网络路径：宿主指定账号 · 不绑定客户端 Key</p>
+      <p v-else-if="metrics.transport === 'direct'" class="muted">网络路径：服务器直连 · Key仅限定范围，不计入账单</p>
       <p v-else-if="metrics.transport === 'account_proxy'" class="muted">网络路径：账号代理 · Key仅限定范围，不计入账单</p>
       <p v-if="typeof metrics.new_ticket === 'boolean'" class="probe-ticket">续接门票：{{ metrics.new_ticket ? '与首轮不同' : '与首轮相同或未返回新门票' }}</p>
     </div>

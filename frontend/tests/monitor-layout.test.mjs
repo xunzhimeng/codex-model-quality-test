@@ -28,8 +28,8 @@ const account = { id: 'a', name: '别称', email: 'example@test.invalid', groups
 function task(name, scheduled, paused, ids = []) {
   return {
     id: name, name, availability: {}, state: {
-      generation: 'v1', control_revision: 3, paused,
-      settings: { scheduled, account_ids: ids, interval_minutes: 30, daily_max: 48, model: `model-${name}`, degradation_policy: 'confirm', confirmation_delay_seconds: 60 },
+      probe_version: 3, generation: 'v1', control_revision: 3, paused,
+      settings: { scheduled, client_key_id: null, account_ids: ids, interval_minutes: 30, daily_max: 48, model: `model-${name}`, degradation_policy: 'confirm', confirmation_delay_seconds: 60 },
       accounts: { a: { last_result: record, action: 'unconfirmed', action_detail: '需核对处置' }, removed: { last_status: 'healthy' } },
     },
   }
@@ -44,7 +44,8 @@ async function panel({ accounts = [account], keys = [], getGroups, settings = {}
   const api = { request: async (...args) => {
     calls.push(args)
     if (args[0] === 'monitor/groups') return getGroups()
-    return { tasks, defaults: tasks[1].state.settings, control_revision: 4 }
+    if (args[0] === 'models') return { models: ['key-model'] }
+    return { tasks, defaults: { ...tasks[1].state.settings, model: '' }, control_revision: 4 }
   } }
   let mounted, tree
   const component = load('MonitorPanel.vue', {
@@ -373,4 +374,67 @@ test('显式选择 ALL 的动态任务保留独有成员和编辑范围，隐藏
   const emptyTask = await panel({ accounts: [], settings: { account_ids: [], group_ids: ['test'] }, getGroups: () => ({ groups: [all] }) })
   await vue.nextTick()
   assert.deepEqual(summaries(await emptyTask.html()), ['其他账号 0 个账号 疑似降级 0 额度不足 0'])
+})
+
+
+test('新建优先全部测试，否则默认内部，可直接保存实际模型和显式空 Key', async () => {
+  for (const keys of [[], [{ id: 'all', name: '全部测试', enabled: true }]]) {
+    const { html, button, calls, find, submit } = await panel({ keys })
+    await html()
+    await button('创建任务').onClick({ currentTarget: null })
+    await html()
+    find(node => node.props?.['aria-label'] === '任务名称')['onUpdate:modelValue']('test')
+    if (keys.length) {
+      assert.deepEqual(calls.at(-1), ['models', { client_key_id: 'all' }])
+      const key = find(node => node.props?.['aria-label'] === '监控客户端Key')
+      key['onUpdate:modelValue'](null)
+      key.onChange()
+    } else assert.deepEqual(calls, [['monitor']])
+    assert.match(await html(), /gpt-6.1-terra/)
+    find(node => node.type === 'input' && node.props?.['aria-label'] === '监控模型')['onUpdate:modelValue']('custom')
+    await submit()
+    assert.equal(calls.at(-1)[1].settings.client_key_id, null)
+    assert.equal(calls.at(-1)[1].settings.model, 'custom')
+  }
+})
+
+test('编辑明确保留内部模型，不将已停用或缺失的 Key 当作内部', async () => {
+  const { html, edit, submit, calls } = await panel({ keys: [{ id: 'all', name: '全部测试', enabled: true }] })
+  assert.match(await html(), /系统内部通道（不绑定 Key）/)
+  await edit()
+  await submit()
+  assert.equal(calls.at(-1)[1].settings.client_key_id, null)
+  assert.equal(calls.at(-1)[1].settings.model, 'model-Alpha')
+  for (const [keys, id] of [[[], 'old'], [[{ id: 'old', enabled: false }], 'old'], [[], undefined]]) {
+    const old = await panel({ keys, settings: { client_key_id: id } })
+    assert.match(await old.edit(), /原 Key 不可用/)
+    await old.submit()
+    assert.deepEqual(old.calls, [['monitor']])
+  }
+})
+
+test('删除提示区分在途、隔离、待确认与停用未确认，提交仅携带原有版本信息', async () => {
+  const { html, button, calls } = await panel()
+  await html()
+  await button('删除任务 Alpha').onClick({ currentTarget: null })
+  assert.match(await html(), /在途.*隔离中.*待确认.*不可删除.*停用结果未确认.*宿主确认对应账号已删除/)
+  await button('确认删除').onClick()
+  assert.deepEqual(calls.at(-1), ['monitor/delete', { task_id: 'Alpha', expected_generation: 'v1', expected_control_revision: 3 }])
+})
+
+
+test('旧无 Key 任务不能通过快捷启用切换内部通道，需手动选择并保存', async () => {
+  const { tasks, html, edit, submit, calls, button, find } = await panel()
+  tasks[0].state.probe_version = 2
+  tasks[0].state.settings.scheduled = false
+  await html()
+  await button('启用任务 Alpha').onClick()
+  assert.deepEqual(calls, [['monitor']])
+  assert.match(await edit(), /请选择探针通道/)
+  await submit()
+  assert.deepEqual(calls, [['monitor']])
+  const select = find(node => node.props?.['aria-label'] === '监控客户端Key')
+  select['onUpdate:modelValue'](null); select.onChange()
+  await submit()
+  assert.equal(calls.at(-1)[1].settings.client_key_id, null)
 })

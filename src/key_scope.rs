@@ -12,6 +12,20 @@ use gateway_plugin_sdk::{
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
+// 只有空值表示不绑定；非空但无效的 Key 不得降为内部通道
+pub fn optional_key<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    let key = Option::<String>::deserialize(input)?.filter(|id| !id.is_empty());
+    if key
+        .as_ref()
+        .is_some_and(|id| id.len() > 128 || id.trim() != id || id.chars().any(char::is_control))
+    {
+        return Err(serde::de::Error::custom("客户端Key无效"));
+    }
+    Ok(key)
+}
+
 #[derive(Deserialize)]
 struct Group {
     id: String,
@@ -35,7 +49,14 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub async fn load(host: &HostClient, key: &str, model: &str) -> Result<Self, String> {
+    pub async fn load(host: &HostClient, key: Option<&str>, model: &str) -> Result<Self, String> {
+        // 内部探针没有客户端目录或分组绑定，仍须逐账号检查模型政策
+        let Some(key) = key else {
+            return Ok(Self {
+                model: model.into(),
+                enabled_groups: None,
+            });
+        };
         let facts: ClientKeyFacts = payload_call(
             host,
             "host.data.keys.get",
@@ -107,7 +128,7 @@ impl Scope {
 
 pub async fn check(
     host: &HostClient,
-    key: &str,
+    key: Option<&str>,
     model: &str,
     info: &accounts::AccountInfo,
 ) -> Result<(), String> {

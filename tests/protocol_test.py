@@ -71,6 +71,8 @@ class Host:
         self.export_token='fixture-token-not-real'
         self.export_count=0
         self.export_data=None
+        self.existence={};self.existence_checks=[]
+        self.account_http=[];self.account_http_fault=None;self.account_streams={}
         self.upstream_user_id=None
         self.runtime_id='fixture-account'
         self.model_policy={'mode':'all','models':[]}
@@ -263,11 +265,38 @@ class Host:
             if self.model_bad_payload:payload=b'invalid model batch'
             else:payload=events(self.model_answer)
             result={'request_id':'fixture-request','events':1}
+        elif method=='host.http.account':
+            assert params['account_id']=='fixture-account' and params['credential_revision']==1
+            req=params['request'];headers={k.lower():bytes(v).decode() for k,v in req['headers']}
+            assert req['method']=='POST' and req['url']=='https://chatgpt.com/backend-api/codex/responses'
+            assert headers['authorization']=='Bearer '+self.export_token and headers['chatgpt-account-id']=='fixture-upstream'
+            document=json.loads(body);assert document['stream'] and document['store'] is False
+            continued='x-codex-turn-state' in headers
+            if continued:
+                assert headers['x-codex-turn-state']=='ticket-first' and headers['cookie']=='__oailb=route-fixture'
+            else:assert 'cookie' not in headers
+            self.account_http.append((document['model'],continued))
+            if self.account_http_fault:
+                self.write({'type':'error','id':msg['id'],'error':{'code':self.account_http_fault,'message':'fixture-sensitive-response','send_state':'not_sent'}})
+                return
+            stream='http-'+str(len(self.account_http))
+            ticket=self.ticket_second if continued else 'ticket-first'
+            result={'status':self.http_status,'http_version':'HTTP/2','stream':stream,'trailers':[],'headers':[
+                ['x-codex-turn-state',list(ticket.encode())],['set-cookie',list(b'__oailb=route-fixture; Secure')]]}
+            data=b'data: '+dump({'type':'response.completed','response':{'status':'completed','model':document['model']}})+b'\n\n'
+            if self.http_status!=200:data=dump({'error':{'code':'insufficient_quota','message':'fixture-sensitive-response'}})
+            self.account_streams[stream]=[data[:7],data[7:]]
+        elif method=='host.http.stream_read':
+            chunks=self.account_streams[params['stream']];result={'eof':not chunks}
+            if chunks:payload=chunks.pop(0)
+            else:del self.account_streams[params['stream']]
+        elif method=='host.http.stream_close':
+            del self.account_streams[params['stream']]
         elif method=='host.http.dispatch':
             from urllib.parse import urlsplit,parse_qs
             assert params['settings'] is None
             assert not any(h['name'].lower() in ('authorization','cookie') for h in params['headers'])
-            uri=urlsplit(params['uri']); code=self.dispatch_status
+            uri=urlsplit(params['uri']); code=self.dispatch_status; envelope=None
             if uri.path=='/api/admin/accounts':
                 assert params['method']=='GET' and not body
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
@@ -282,6 +311,13 @@ class Host:
             elif uri.path=='/api/admin/account-groups':
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
                 data={'items':[{'id':'fixture-group','enabled':self.group_enabled}],'page':{'totalPages':1}}
+            elif uri.path=='/api/admin/accounts/concurrency':
+                query=parse_qs(uri.query);assert params['method']=='GET' and not body
+                account_id=query['accountId'][0]
+                assert query=={'accountId':[account_id],'page':['1'],'pageSize':['1']}
+                self.existence_checks.append(account_id)
+                code,envelope=self.existence.get(account_id,(200,None))
+                data={'accountId':account_id,'items':[]}
             elif uri.path=='/api/admin/accounts/export':
                 assert parse_qs(uri.query)=={'accountIds':['fixture-account'],'confirm':['export_sensitive_accounts']}
                 assert params['method']=='GET' and not body
@@ -299,7 +335,7 @@ class Host:
                 data={'count':1}
             else: raise AssertionError('unexpected admin route '+uri.path)
             handle=f'admin-{len(self.body_streams)}'
-            self.body_streams[handle]=dump({'code':200,'message':'OK','data':data})
+            self.body_streams[handle]=dump(envelope if envelope is not None else {'code':200,'message':'OK','data':data})
             result={'status':code,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':handle},'response':None,'session':False}
         elif method=='host.http.body_read':
             data=self.body_streams[params['handle']]
@@ -634,6 +670,38 @@ class Integration(unittest.TestCase):
         self.task_state()['accounts']['fixture-account']['action']='pending'
         status,result=self.delete_task(task)
         self.assertEqual(status,400,result);self.assertIn('未确认停用',result['error'])
+    def test_delete_requires_confirmed_missing_for_every_unconfirmed_account(self):
+        self.configure_monitor(degradation_policy='immediate');self.host.fail_disable=True
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        history=dump(self.host.states['history']);accounts=self.task_state()['accounts']
+        accounts['archived']={'action':'unconfirmed','action_detail':'audit'}
+        task=self.monitor_snapshot();before=dump(self.host.states['monitor'])
+        missing=(404,{'code':40401,'message':'账号不存在','data':None})
+        self.host.existence['archived']=missing
+        for response in [(200,missing[1]),(404,{'code':40401,'message':'管理接口不存在','data':None}),
+                         (404,{'code':40402,'message':'账号不存在','data':None}),
+                         (404,{}),(403,None),(503,None)]:
+            self.host.existence['fixture-account']=response
+            self.assertEqual(self.delete_task(task)[0],400)
+            self.assertEqual(dump(self.host.states['monitor']),before)
+        self.host.existence['fixture-account']=missing
+        accounts['archived']['action']='pending';self.host.existence_checks.clear()
+        self.assertEqual(self.delete_task(task)[0],400);self.assertEqual(self.host.existence_checks,[])
+        accounts['archived']['action']='unconfirmed';self.host.account_exists=False
+        status,snap=self.delete_task(task);self.assertEqual(status,200,snap)
+        self.assertEqual(snap['tasks'],[]);self.assertEqual(self.host.existence_checks,['archived','fixture-account'])
+        self.assertEqual(dump(self.host.states['history']),history);self.assertEqual(self.host.disable_count,1)
+    def test_delete_orphan_guard_requires_unchanged_registry(self):
+        task=self.configure_monitor();self.task_state()['accounts']['fixture-account']['action']='unconfirmed'
+        self.host.existence['fixture-account']=(404,{'code':40401,'message':'账号不存在','data':None})
+        callback=self.host.callback
+        def changed(msg,body):
+            if msg['method']=='host.http.dispatch' and '/accounts/concurrency?' in msg['params']['uri']:
+                self.host.states['monitor']['version']+=1
+            callback(msg,body)
+        self.host.callback=changed
+        status,result=self.delete_task(task);self.assertEqual(status,400);self.assertIn('变化',result['error'])
+        self.assertEqual(self.monitor_snapshot()['id'],task['id'])
     def test_delete_confirmed_disabled_task_does_not_restore_account(self):
         self.configure_monitor(degradation_policy='immediate');self.due()
         self.host.call('plugin.reconcile',stage='maintenance')
@@ -721,6 +789,33 @@ class Integration(unittest.TestCase):
         self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.host.proxy.connects,1)
         self.assertEqual(self.host.call('GET','monitor')[1]['tasks'][1]['total_runs'],0)
+    def test_save_prunes_departed_results_before_admission_and_preserves_audit(self):
+        task=self.configure_monitor(auto_disable=False);self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.control(True,'fixture-account')
+        history=dump(self.host.states['history']);accounts=self.task_state()['accounts']
+        for i in range(100):
+            accounts[f'removed-{i}']={'last_record_id':'x'*64,'last_status':'healthy','last_checked_ms':5,'total_runs':1,'next_due_ms':1000}
+        accounts['empty']={'last_status':'rejected','last_record_id':'discard'}
+        accounts['audit']={'last_record_id':'retained','action':'unconfirmed','action_detail':'保留审计'}
+        accounts['busy']={'last_record_id':'previous','active':{'id':'op','started_ms':int(time.time()*1000),'confirmation':False,'counted':True,'valid':True}}
+        self.host.extra_accounts=[{'id':'replacement'}]
+        saved=self.configure_monitor(account_ids=['replacement'],auto_disable=False)
+        stored=self.task_state()['accounts'];self.assertNotIn('empty',stored)
+        self.assertEqual(stored['removed-0'],{'total_runs':1})
+        self.assertLess(len(dump(stored)),8000)
+        self.assertEqual(stored['audit']['last_record_id'],'retained');self.assertEqual(stored['busy']['last_record_id'],'previous')
+        self.assertTrue(stored['fixture-account']['paused']);self.assertNotIn('last_record_id',stored['fixture-account'])
+        self.assertEqual(saved['total_runs'],101);self.assertEqual(saved['daily_runs'],1)
+        self.assertEqual(dump(self.host.states['history']),history)
+        returned=self.configure_monitor(auto_disable=False,daily_max=1)
+        self.assertTrue(returned['state']['accounts']['fixture-account']['paused'])
+        self.assertEqual(returned['daily_runs'],1)
+        self.assertNotIn('last_result',returned['state']['accounts']['fixture-account'])
+    def test_maintenance_prunes_legacy_departures_without_membership_change(self):
+        self.configure_monitor(auto_disable=False)
+        accounts=self.task_state()['accounts'];accounts['former']={'last_status':'healthy','last_record_id':'old','last_checked_ms':1}
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertNotIn('former',self.task_state()['accounts']);self.assertEqual(self.host.export_count,0)
     def test_task_capacity_admission_rejects_growth_but_allows_pause_and_disable(self):
         self.configure_monitor(auto_disable=False)
         task=self.host.states['monitor']['value']['tasks'][0]
@@ -1154,6 +1249,7 @@ class Integration(unittest.TestCase):
         snapshot=self.monitor_snapshot()['state']
         self.assertTrue(snapshot['settings']['scheduled']);self.assertTrue(snapshot['settings']['auto_disable']);self.assertTrue(snapshot['paused'])
         self.assertIsNone(snapshot['settings']['client_key_id']);self.assertEqual(snapshot['accounts']['fixture-account']['streak'],0)
+        self.assertEqual(self.control(False)[0],400)
         self.assertEqual(self.host.export_count,0);self.assertEqual(len(self.host.http),0)
         self.assertEqual(snapshot['generation'],self.monitor_snapshot()['state']['generation'])
     def test_proxy_redirect_is_not_followed(self):
@@ -1163,9 +1259,72 @@ class Integration(unittest.TestCase):
     def test_account_model_policy_is_enforced(self):
         self.host.model_policy={'mode':'denylist','models':['fixture-model']}
         self.assertEqual(self.run_request('fixture-account-model','probe')[0],400);self.assertEqual(self.host.export_count,0)
-    def test_probe_missing_key_is_rejected(self):
-        status,_=self.host.call('POST','run',{'id':'fixture-missing-key','batch_id':'fixture-batch','account_id':'fixture-account','mode':'probe','model':'fixture-model','effort':'default','client_key_id':None,'question_id':None})
-        self.assertEqual(status,400);self.assertEqual(self.host.export_count,0)
+    def internal_probe(self,op='fixture-no-key',key=None):
+        return self.host.call('POST','run',{'id':op,'batch_id':'fixture-batch','account_id':'fixture-account','mode':'probe','model':'custom-model','effort':'default','client_key_id':key,'question_id':None})
+    def test_internal_models_and_manual_probe_are_keyless_and_account_bound(self):
+        self.host.key_enabled=False;self.host.model_names=[];self.host.ticket_second='ticket-first'
+        for body in [{},{'client_key_id':None},{'client_key_id':''}]:
+            self.assertEqual(self.host.call('POST','models',body),(200,{'models':['gpt-6.1-terra']}))
+        status,result=self.internal_probe(key='');self.assertEqual(status,200,result)
+        record=result['record'];self.assertEqual(record['status'],'healthy',record['detail'])
+        self.assertEqual(record['metrics']['transport'],'host_account')
+        self.assertEqual(self.host.account_http,[('custom-model',False),('custom-model',True)])
+        self.assertEqual(self.host.account_streams,{})
+        self.assertEqual(self.host.proxy.connects,0)
+        self.assertFalse(set(self.host.calls)&{'host.models.list','host.data.keys.get','host.model.execute'})
+        self.assertTrue(self.internal_probe(key='')[1]['replayed']);self.assertEqual(len(self.host.account_http),2)
+        for value in ['ticket-first','route-fixture',self.host.proxy.url,self.host.export_token]:
+            self.assertNotIn(value,dump(self.host.states).decode())
+    def test_internal_legacy_missing_key_does_not_enable_on_close_or_resume(self):
+        self.configure_monitor();state=self.task_state();state['probe_version']=2;state['settings']['client_key_id']=None
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertTrue(self.monitor_snapshot()['state']['paused']);self.assertEqual(self.host.account_http,[])
+        self.assertEqual(self.control(False)[0],400)
+        self.configure_monitor(scheduled=False,auto_disable=False,client_key_id=None)
+        self.assertEqual(self.task_state()['probe_version'],2)
+        self.configure_monitor(client_key_id=None)
+        self.assertEqual(self.control(False)[0],200)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance');self.assertEqual(len(self.host.account_http),2)
+    def test_internal_monitor_dynamic_rechecks_and_disables_after_confirmation(self):
+        self.host.key_enabled=False;self.host.model_names=[]
+        self.configure_monitor(client_key_id=None,account_ids=[],group_ids=['fixture-group'])
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.disable_count,0);self.assertIsNotNone(self.task_state()['accounts']['fixture-account']['confirm_due_ms'])
+        self.due(confirmation=True);self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.host.disable_count,1);self.assertEqual(self.monitor_snapshot()['total_runs'],2)
+        self.assertEqual(self.host.account_http,[('fixture-model',False),('fixture-model',True)]*2)
+        self.assertFalse(set(self.host.calls)&{'host.models.list','host.data.keys.get','host.model.execute'})
+    def test_internal_channel_does_not_mask_key_errors_or_skip_account_policy(self):
+        self.host.key_enabled=False
+        self.assertEqual(self.run_request('fixture-bound-key','probe')[0],400)
+        self.assertEqual(self.internal_probe(key='  ')[0],400)
+        self.assertEqual(self.host.call('POST','run',{'id':'fixture-no-key-q','batch_id':'fixture-batch','account_id':'fixture-account','mode':'question','model':'fixture-model','effort':'default','client_key_id':None,'question_id':'candy'})[0],400)
+        self.host.model_policy={'mode':'denylist','models':['fixture-model','custom-model']}
+        self.assertEqual(self.internal_probe()[0],400);self.assertEqual(self.new_task(client_key_id=None)[0],400)
+        self.host.account_enabled=False;self.assertEqual(self.internal_probe()[0],400)
+        self.assertEqual(self.host.export_count,0);self.assertEqual(self.host.account_http,[])
+    def test_internal_host_rejection_and_quota_do_not_fall_back_or_leak(self):
+        for fault in ('conflict','permission_denied'):
+            self.host.account_http_fault=fault
+            record=self.internal_probe('fixture-internal-'+fault)[1]['record']
+            self.assertEqual(record['status'],'inconclusive');self.assertEqual(record['metrics']['attempt_count'],1)
+        self.host.account_http_fault=None;self.host.http_status=429
+        record=self.internal_probe('fixture-internal-quota')[1]['record']
+        self.assertEqual(record['metrics']['failure']['kind'],'quota_exhausted')
+        self.assertEqual(len(self.host.account_http),3);self.assertEqual(self.host.proxy.connects,0)
+        self.assertNotIn('fixture-sensitive-response',dump(self.host.states).decode())
+        self.host.http_status=200
+        callback=self.host.callback
+        def broken_read(msg,body):
+            if msg['method']=='host.http.stream_read':
+                self.host.write({'type':'error','id':msg['id'],'error':{'code':'permission_denied','message':'fixture-sensitive-response','send_state':'sent'}})
+                return
+            callback(msg,body)
+        self.host.callback=broken_read
+        record=self.internal_probe('fixture-internal-stream')[1]['record']
+        self.assertEqual(record['metrics']['failure']['kind'],'permission_denied')
+        self.assertIn('host.http.stream_close',self.host.calls);self.assertEqual(self.host.account_streams,{})
+        self.assertNotIn('fixture-sensitive-response',dump(self.host.states).decode())
     def test_background_timeout_preserves_details_without_disabling(self):
         self.configure_monitor();self.due();self.host.call('plugin.reconcile',stage='maintenance')
         self.host.stall_stream=True;self.due(confirmation=True);started=time.monotonic()
@@ -1624,8 +1783,11 @@ class Integration(unittest.TestCase):
         self.host.account_groups=[];self.due(confirmation=True)
         self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.monitor_snapshot()['state']['settings']['account_ids'],[])
-        left=self.task_state()['accounts']['fixture-account']
+        stored=self.task_state()['accounts']['fixture-account']
+        self.assertEqual(set(stored),{'total_runs','daily_runs','count_day'})
+        left=self.monitor_snapshot()['state']['accounts']['fixture-account']
         self.assertIsNone(left['confirm_due_ms']);self.assertEqual(left['streak'],0)
+        self.assertNotIn('last_result',left);self.assertFalse(left['last_record_id'])
         self.host.account_groups=[self.host.group_options[1]]
         self.host.call('plugin.reconcile',stage='maintenance')
         returned=self.monitor_snapshot()

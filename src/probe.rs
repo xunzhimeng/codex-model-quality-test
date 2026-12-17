@@ -1,4 +1,6 @@
 //! 执行两轮门票探针并生成脱敏的判定和重试详情
+mod transport;
+
 use crate::{proxy_transport, store::now_ms};
 use gateway_plugin_sdk::{
     call::{host::AuthRuntimeAccount, services::settings::PreviewClientProfile},
@@ -8,6 +10,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use transport::Attempt;
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const MAX_BODY: usize = 1024 * 1024;
@@ -105,16 +108,20 @@ pub async fn run(
     model: &str,
     timeout: Duration,
     proxy_required: bool,
+    internal: bool,
 ) -> ProbeResult {
     let start = Instant::now();
     let attempt_budget = timeout / MAX_ATTEMPTS;
     let mut rounds = Vec::new();
     let mut attempts = Vec::new();
     let mut stop = None;
-    let mut transport = None;
-    // 一次测试冻结身份与代理，重试从新的首轮开始，绝不复用失败尝试的门票。
-    let prepared =
-        tokio::time::timeout(attempt_budget, prepare(host, account, proxy_required)).await;
+    let mut transport = internal.then_some("host_account");
+    // 一次测试冻结身份，重试从新的首轮开始，绝不复用失败尝试的门票
+    let prepared = tokio::time::timeout(
+        attempt_budget,
+        prepare(host, account, proxy_required, internal),
+    )
+    .await;
     let mut final_result = match prepared {
         Ok(Ok((connection, headers))) => {
             transport = Some(connection.transport);
@@ -126,12 +133,15 @@ pub async fn run(
                     break;
                 }
                 let attempt_start = Instant::now();
-                result = match tokio::time::timeout(
+                let mut attempt = Attempt::new(&connection.client);
+                let outcome = tokio::time::timeout(
                     attempt_budget.min(remaining),
-                    execute(&connection.client, &headers, model, number, &mut rounds),
+                    execute(&mut attempt, &headers, model, number, &mut rounds),
                 )
-                .await
-                {
+                .await;
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let _ = tokio::time::timeout(remaining, attempt.close()).await;
+                result = match outcome {
                     Ok(result) => result,
                     Err(_) => {
                         let mut failure = Failure::new("timeout", "探针超时", true);
@@ -230,18 +240,19 @@ fn retry_wait(
     Ok(wait)
 }
 
-async fn prepare(
-    host: &HostClient,
-    account: &AuthRuntimeAccount,
+async fn prepare<'a>(
+    host: &'a HostClient,
+    account: &'a AuthRuntimeAccount,
     proxy_required: bool,
-) -> Result<(proxy_transport::Connection, HeaderMap), Failure> {
+    internal: bool,
+) -> Result<(proxy_transport::Connection<'a>, HeaderMap), Failure> {
     eligibility(account)?;
     let profile = host
         .service::<PreviewClientProfile>(("openai".into(), None))
         .await
         .map_err(|_| "宿主OpenAI客户端身份读取失败，未发送探针")?;
     let mut headers = identity_headers(&profile)?;
-    let connection = proxy_transport::connection(host, account, proxy_required).await?;
+    let connection = proxy_transport::connection(host, account, proxy_required, internal).await?;
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", connection.token))
         .map_err(|_| "账号访问令牌无法用于请求头，未发送探针")?;
     authorization.set_sensitive(true);
@@ -257,7 +268,7 @@ async fn prepare(
 }
 
 async fn execute(
-    client: &reqwest::Client,
+    client: &mut Attempt<'_>,
     headers: &HeaderMap,
     model: &str,
     attempt: u32,
@@ -328,7 +339,7 @@ fn new_ticket(first: &str, second: &str) -> bool {
 }
 
 async fn measured_shot(
-    client: &reqwest::Client,
+    client: &mut Attempt<'_>,
     headers: &HeaderMap,
     model: &str,
     ticket: &str,
@@ -346,49 +357,47 @@ async fn measured_shot(
 }
 
 async fn shot(
-    client: &reqwest::Client,
+    client: &mut Attempt<'_>,
     headers: &HeaderMap,
     model: &str,
     ticket: &str,
     cookies: &[String],
     round: &mut Round,
 ) -> Result<Shot, Failure> {
-    let mut request = client
-        .post(ENDPOINT)
-        .headers(headers.clone())
-        .header("session-id", uuid::Uuid::new_v4().to_string())
-        .header("x-client-request-id", uuid::Uuid::new_v4().to_string())
-        .header("x-codex-routing-hint", format!("model={model}"));
+    let mut headers = headers.clone();
+    let mut insert = |name: &'static str, value: &str| -> Result<(), Failure> {
+        let value = HeaderValue::from_str(value).map_err(|_| "探针请求头无效")?;
+        headers.insert(name, value);
+        Ok(())
+    };
+    insert("session-id", &uuid::Uuid::new_v4().to_string())?;
+    insert("x-client-request-id", &uuid::Uuid::new_v4().to_string())?;
+    insert("x-codex-routing-hint", &format!("model={model}"))?;
     if !ticket.is_empty() {
-        request = request.header("x-codex-turn-state", ticket);
+        insert("x-codex-turn-state", ticket)?;
     }
     if !cookies.is_empty() {
-        request = request.header("cookie", cookies.join("; "));
+        insert("cookie", &cookies.join("; "))?;
     }
     let body = json!({"model":model,"instructions":"Reply with OK.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with OK."}]}],"stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"]});
-    let mut response = request
-        .body(serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                Failure::new("timeout", "探针请求超时", true)
-            } else {
-                Failure::new("connection_error", "探针连接失败", true)
-            }
-        })?;
-    round.http_status = Some(response.status().as_u16());
-    read_shot(&mut response, round).await
+    let body = serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?;
+    let (status, headers, response) = client.send(headers, body).await?;
+    round.http_status = Some(status);
+    read_shot(status, &headers, response, round).await
 }
 
-async fn read_shot(response: &mut reqwest::Response, round: &mut Round) -> Result<Shot, Failure> {
+async fn read_shot(
+    status: u16,
+    headers: &HeaderMap,
+    mut response: transport::Body<'_>,
+    round: &mut Round,
+) -> Result<Shot, Failure> {
     let mut out = Shot {
-        status: response.status().as_u16(),
+        status,
         ..Shot::default()
     };
-    let status = out.status;
     if status != 200 {
-        let retry_after = response.headers().get("retry-after").map(|v| {
+        let retry_after = headers.get("retry-after").map(|v| {
             // 有等待声明但无法解析时不猜测短等待，保守停止本轮重试。
             v.to_str()
                 .ok()
@@ -397,11 +406,11 @@ async fn read_shot(response: &mut reqwest::Response, round: &mut Round) -> Resul
         });
         round.failure = Some(http_failure(status, &[], retry_after));
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| http_failure(status, &body, retry_after))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            let mut failure = http_failure(status, &body, retry_after);
+            failure.retryable &= error.retryable;
+            failure
+        })? {
             if body.len() + chunk.len() > 8192 {
                 break;
             }
@@ -410,7 +419,7 @@ async fn read_shot(response: &mut reqwest::Response, round: &mut Round) -> Resul
         }
         return Err(http_failure(status, &body, retry_after));
     }
-    for (name, value) in response.headers() {
+    for (name, value) in headers {
         let name = name.as_str();
         if !name.eq_ignore_ascii_case("x-codex-turn-state")
             && !name.eq_ignore_ascii_case("set-cookie")
@@ -444,11 +453,7 @@ async fn read_shot(response: &mut reqwest::Response, round: &mut Round) -> Resul
     round.ticket_length = out.ticket.len();
     round.routing_cookie_count = out.cookies.len();
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Failure::new("read_error", "响应流读取中断", true))?
-    {
+    while let Some(chunk) = response.chunk().await? {
         if body.len() + chunk.len() > MAX_BODY {
             return Err(Failure::new("invalid_response", "探针响应超过上限", false));
         }
@@ -477,8 +482,8 @@ fn http_failure(status: u16, body: &[u8], retry_after: Option<u64>) -> Failure {
     if retry_after.is_some() {
         failure.retry_after_ms = retry_after;
     }
-    // HTTP认证失败本身已足够确定不可重试，不能被含糊的错误文案放宽。
-    if matches!(status, 401 | 403) {
+    // 重定向、认证拒绝和冲突不能被正文中的临时错误放宽为可重试
+    if matches!(status, 300..=399 | 401 | 403 | 409) {
         failure.retryable = false;
     }
     if retry_after == Some(u64::MAX) {

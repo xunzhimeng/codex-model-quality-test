@@ -65,6 +65,7 @@ pub struct RunRequest {
     pub mode: String,
     pub model: String,
     pub effort: String,
+    #[serde(default, deserialize_with = "key_scope::optional_key")]
     pub client_key_id: Option<String>,
     pub question_id: Option<String>,
 }
@@ -98,18 +99,8 @@ impl RunRequest {
         if !matches!(self.mode.as_str(), "question" | "probe") {
             return Err("测试类型无效".into());
         }
-        if self
-            .client_key_id
-            .as_ref()
-            .is_none_or(|s| s.trim().is_empty() || s.len() > 128)
-        {
-            return Err("请选择客户端Key".into());
-        }
         if self.mode == "question"
-            && (self
-                .client_key_id
-                .as_ref()
-                .is_none_or(|s| s.is_empty() || s.len() > 128)
+            && (self.client_key_id.is_none()
                 || self
                     .question_id
                     .as_ref()
@@ -126,7 +117,8 @@ impl RunRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelsRequest {
-    client_key_id: String,
+    #[serde(default, deserialize_with = "key_scope::optional_key")]
+    client_key_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,14 +251,15 @@ impl App {
             }
             ("POST", "models") => {
                 let request: ModelsRequest = decode(&call.payload)?;
-                if request.client_key_id.is_empty() || request.client_key_id.len() > 128 {
-                    return Err("客户端Key无效".into());
-                }
+                let Some(client_key_id) = request.client_key_id else {
+                    // 无 Key 时仅提供输入建议，不冒充宿主已授权的完整模型目录
+                    return json_response(200, &json!({"models":["gpt-6.1-terra"]}));
+                };
                 let models: ModelListResult = metadata_call(
                     host,
                     "host.models.list",
                     &ModelListRequest {
-                        client_key_id: request.client_key_id,
+                        client_key_id,
                         protocol: "openai".into(),
                         client_version: concat!("model-quality-test/", env!("CARGO_PKG_VERSION"))
                             .into(),
@@ -411,7 +404,7 @@ impl App {
         if request.mode == "probe" {
             key_scope::check(
                 host,
-                request.client_key_id.as_deref().unwrap_or_default(),
+                request.client_key_id.as_deref(),
                 &request.model,
                 &identity,
             )
@@ -475,6 +468,7 @@ impl App {
                     .proxy_endpoint
                     .as_ref()
                     .is_some_and(|s| !s.is_empty()),
+                request.client_key_id.is_none(),
             )
             .await;
             Ok((r.status, None, r.detail, r.metrics))
@@ -667,6 +661,9 @@ mod tests {
         };
         assert!(r.validate().is_ok());
         r.client_key_id = None;
+        assert!(r.validate().is_ok());
+        r.mode = "question".into();
+        r.question_id = Some("candy".into());
         assert!(r.validate().is_err());
         r.client_key_id = Some("key".into());
         r.effort = "unsafe".into();

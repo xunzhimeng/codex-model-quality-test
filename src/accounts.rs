@@ -64,11 +64,11 @@ struct Envelope<T> {
 }
 
 // 受管内部HTTP采用宿主插件身份，不保存或转发用户的管理认证头。
-pub async fn admin<T: DeserializeOwned>(
+async fn admin_response(
     host: &HostClient,
     uri: String,
     body: Option<Value>,
-) -> Result<T, String> {
+) -> Result<(u16, Vec<u8>), String> {
     let request = HttpRequest {
         settings: Value::Null,
         method: if body.is_some() { "POST" } else { "GET" }.into(),
@@ -91,7 +91,7 @@ pub async fn admin<T: DeserializeOwned>(
         .await
         .map_err(|_| "宿主账号接口调用未确认")?;
     let result = async {
-        if response.status != 200 {
+        if !matches!(response.status, 200 | 404) {
             return Err(format!("宿主账号接口返回HTTP {}", response.status));
         }
         let mut bytes = Vec::new();
@@ -108,18 +108,51 @@ pub async fn admin<T: DeserializeOwned>(
                 bytes.extend(data);
             }
         }
-        let envelope: Envelope<T> = serde_json::from_slice(&bytes)
-            .map_err(|_| "宿主账号响应格式无效，请核对 CPR 和插件版本")?;
-        if envelope.code != 200 {
-            return Err("宿主账号操作未成功".into());
-        }
-        Ok(envelope.data)
+        Ok((response.status, bytes))
     }
     .await;
     if result.is_err() {
         let _ = response.body.close().await;
     }
     result
+}
+
+pub async fn admin<T: DeserializeOwned>(
+    host: &HostClient,
+    uri: String,
+    body: Option<Value>,
+) -> Result<T, String> {
+    let (status, bytes) = admin_response(host, uri, body).await?;
+    if status != 200 {
+        return Err(format!("宿主账号接口返回HTTP {status}"));
+    }
+    let envelope: Envelope<T> = serde_json::from_slice(&bytes)
+        .map_err(|_| "宿主账号响应格式无效，请核对 CPR 和插件版本")?;
+    if envelope.code != 200 {
+        return Err("宿主账号操作未成功".into());
+    }
+    Ok(envelope.data)
+}
+
+// 账号并发明细先按本地 ID 查存在性，包括停用账号。路由不存在也返回 40401，不能只看状态码
+pub async fn confirmed_missing(host: &HostClient, id: &str) -> bool {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return false;
+    }
+    let uri = format!("/api/admin/accounts/concurrency?accountId={id}&page=1&pageSize=1");
+    let Ok((404, bytes)) = admin_response(host, uri, None).await else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes).is_ok_and(|response| {
+        response.get("code") == Some(&json!(40401))
+            && response.get("message").and_then(Value::as_str) == Some("账号不存在")
+            && response.get("data").is_some_and(Value::is_null)
+    })
 }
 
 // 空组也可提前配置，不能只从已有账号反推分组目录

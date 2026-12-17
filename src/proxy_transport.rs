@@ -1,4 +1,4 @@
-//! 校验单账号导出文件，为探针创建与该账号出站设置一致的客户端
+//! 校验单账号导出与代理配置，选择宿主账号出站或本地客户端
 use crate::accounts;
 use gateway_plugin_sdk::{call::host::AuthRuntimeAccount, client::HostClient};
 use reqwest::{Client, Proxy, redirect::Policy};
@@ -87,18 +87,24 @@ impl Export {
     }
 }
 
-pub struct Connection {
-    pub client: Client,
+pub enum Transport<'a> {
+    Local(Client),
+    Host(&'a HostClient, &'a AuthRuntimeAccount),
+}
+
+pub struct Connection<'a> {
+    pub client: Transport<'a>,
     pub token: String,
     pub upstream_id: String,
     pub transport: &'static str,
 }
 
-pub async fn connection(
-    host: &HostClient,
-    account: &AuthRuntimeAccount,
+pub async fn connection<'a>(
+    host: &'a HostClient,
+    account: &'a AuthRuntimeAccount,
     proxy_required: bool,
-) -> Result<Connection, String> {
+    internal: bool,
+) -> Result<Connection<'a>, String> {
     // 导出合同以逗号分割 ID，只接受内置账号的安全标识，禁止变成多账号选择
     let id = &account.account_id;
     if id.is_empty()
@@ -132,33 +138,47 @@ pub async fn connection(
         .access_token
         .filter(|s| !s.is_empty())
         .ok_or("账号导出缺少访问令牌")?;
-    Ok(Connection {
-        client: client(proxy.as_deref())?,
-        token,
-        upstream_id: material.account_id,
-        transport: if proxy.is_some() {
+    let (client, transport) = if internal {
+        // 宿主逐次选择账号当前代理，导出仍须通过原有代理检查
+        if let Some(proxy) = proxy.as_deref() {
+            checked_proxy(proxy)?;
+        }
+        (Transport::Host(host, account), "host_account")
+    } else {
+        let name = if proxy.is_some() {
             "account_proxy"
         } else {
             "direct"
-        },
+        };
+        (Transport::Local(client(proxy.as_deref())?), name)
+    };
+    Ok(Connection {
+        client,
+        token,
+        upstream_id: material.account_id,
+        transport,
     })
+}
+
+fn checked_proxy(proxy: &str) -> Result<Proxy, String> {
+    let url = reqwest::Url::parse(proxy).map_err(|_| "账号代理格式无效")?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+        || url.host_str().is_none()
+        || url.port_or_known_default().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err("账号代理格式无效".into());
+    }
+    Proxy::all(proxy).map_err(|_| "账号代理配置无效".into())
 }
 
 fn client(proxy: Option<&str>) -> Result<Client, String> {
     // 禁用环境代理；有账号代理时只走该代理，无配置时才使用服务器出口。
     let mut builder = Client::builder().no_proxy();
     if let Some(proxy) = proxy {
-        let url = reqwest::Url::parse(proxy).map_err(|_| "账号代理格式无效")?;
-        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-            || url.host_str().is_none()
-            || url.port_or_known_default().is_none()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !matches!(url.path(), "" | "/")
-        {
-            return Err("账号代理格式无效".into());
-        }
-        builder = builder.proxy(Proxy::all(proxy).map_err(|_| "账号代理配置无效")?);
+        builder = builder.proxy(checked_proxy(proxy)?);
     }
     builder
         .redirect(Policy::none())
