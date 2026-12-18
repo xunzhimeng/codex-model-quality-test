@@ -23,9 +23,11 @@
 
 以下截图使用真实插件进程和内存宿主回调桩生成，全部为测试数据，不代表真实上游或 Linux Docker 安装验收。
 
-![降智中心](docs/screenshots/center-v0151.png)
+![降智中心](docs/screenshots/center-v0170.png)
 
-[定时监控](docs/screenshots/monitor-v0151.png) · [展开分组](docs/screenshots/expanded-v0151.png) · [暗色窄屏](docs/screenshots/mobile-v0151.png) · [账号选择](docs/screenshots/picker-v0150.png) · [内部探针](docs/screenshots/internal-probe-v0160.png) · [创建任务](docs/screenshots/internal-editor-v0160.png) · [额度复测](docs/screenshots/recovered-v0150.png) · [最近报错](docs/screenshots/errors-v0150.png)
+[已隐藏账号](docs/screenshots/hidden-v0170.png) · [最近报错](docs/screenshots/errors-v0170.png) · [测试记录](docs/screenshots/history-v0170.png) · [清空历史确认](docs/screenshots/clear-v0170.png) · [暗色窄屏](docs/screenshots/mobile-v0170.png)
+
+[定时监控](docs/screenshots/monitor-v0151.png) · [展开分组](docs/screenshots/expanded-v0151.png) · [账号选择](docs/screenshots/picker-v0150.png) · [内部探针](docs/screenshots/internal-probe-v0160.png) · [创建任务](docs/screenshots/internal-editor-v0160.png) · [额度复测](docs/screenshots/recovered-v0150.png)
 
 ## 使用
 
@@ -57,7 +59,9 @@ Key 可见并不保证所选 OAuth 账号支持该上游模型。模型调用指
 
 「最近报错」列出插件保留的调用失败及未取得判定记录，可按账号、分组、模型、来源与结果筛选。答错、疑似降级、结果未确认和重试后成功不计为报错。未生成测试记录的任务错误在「定时监控」查看
 
-测试记录页底部可按账号「清除历史」，需确认后删除该账号全部当前保留的题目／探针历史；宿主账号、题库、监控任务、次数和停用审计不变。已从宿主移除的账号仍可按历史选择清除。实际执行中的该账号暂不可清除；无当前执行的旧失败／未确认记录不永久阻塞清除。历史在确认后变化会拒绝陈旧删除，刷新后需重新确认。清除不可撤销，不自动重测，也会移除这些操作ID的历史去重凭证；监控已保存的次数与停用审计保留，最近详情可能因历史已清除而不可用。
+「降智中心」和「最近报错」的「隐藏」按账号生效，同一账号在所有分组、模型中的记录和计数都会从这两页隐藏。点击「已隐藏」按名称、邮箱或 ID 找到账号，再点「恢复」。名单由当前插件实例共享，刷新或重启后保留，不会暂停监控或清除测试记录。恢复最后一个账号会释放名单占用的状态记录。回退到仅支持 3 条状态记录的旧版本前，请先恢复所有隐藏账号
+
+在「降智中心」「最近报错」或「测试记录」直接点击账号旁的「清空历史」，核对名称、账号 ID 和总条数后确认。清空范围是该账号全部保留的题目和探针记录，不限当前筛选或模型。已从宿主移除的账号也可以按历史名称和 ID 清空。清空不改变宿主账号、题库、隐藏名单、监控任务、次数或停用审计。实际执行中的该账号暂不可清除；无当前执行的旧失败／未确认记录不永久阻塞清除。历史在确认后变化会拒绝陈旧删除，刷新后需重新确认。清除不可撤销，不自动重测，也会移除这些操作ID的历史去重凭证；监控已保存的次数与停用审计保留，最近详情可能因历史已清除而不可用。
 
 ## 门票探针边界
 

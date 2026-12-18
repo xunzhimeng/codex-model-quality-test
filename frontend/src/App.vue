@@ -56,9 +56,11 @@ const running = ref(false), stopping = ref(false), completed = ref(0), total = r
 const current = ref<TestRecord | null>(null), dialog = ref<HTMLDialogElement | null>(null)
 const customJson = ref(''), savedJson = ref(''), bankSaving = ref(false), bankVersion = ref<number | null>(null)
 const historyDeleteDialog = ref<HTMLDialogElement | null>(null)
-const historyDeleteOpen = ref(false), historyDeleteError = ref(''), historyDeleteStale = ref(false)
-const historyDeleteAccountId = ref(''), historyDeleteTargetId = ref(''), historyDeleteName = ref('')
-const historyDeleteExpectedVersion = ref<number | null>(null), historyDeleteCount = ref(0)
+const historyDeleteError = ref(''), historyDeleteStale = ref(false)
+const historyDeleteTarget = ref<{ id: string; name: string; email?: string | null; count: number; version: number | null } | null>(null)
+const hiddenDialog = ref<HTMLDialogElement | null>(null)
+const hiddenIds = ref<Set<string>>(), changingId = ref(''), hiddenSearch = ref('')
+const hiddenLoading = ref(false), hiddenError = ref('')
 const search = ref(''), groupId = ref(''), recordMode = ref(''), page = ref(1)
 const pageSize = 12
 const selectedQuestion = computed(() => catalog.value.questions.find(q => q.id === selectedQuestions.value[0]))
@@ -77,14 +79,20 @@ const pageCount = computed(() => Math.max(1, Math.ceil(displayedRecords.value.le
 const pageRecords = computed(() => displayedRecords.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 watch([tab, search, groupId, recordMode, batchId], () => { page.value = 1 })
 watch(pageCount, count => { page.value = Math.min(page.value, count) })
-const historyAccountOptions = computed(() => {
+const historyAccounts = computed(() => {
   const options = new Map<string, { id: string; name: string; count: number }>()
   for (const record of records.value) {
     const existing = options.get(record.account_id)
     if (existing) existing.count++
     else options.set(record.account_id, { id: record.account_id, name: accountName(record.account_id, record.account_name), count: 1 })
   }
-  return [...options.values()]
+  return options
+})
+const hiddenAccounts = computed(() => {
+  const query = hiddenSearch.value.trim().toLowerCase()
+  if (!hiddenIds.value) return []
+  return [...hiddenIds.value].map(id => ({ id, account: directory.value.get(id), name: historyAccounts.value.get(id)?.name || id }))
+    .filter(({ id, account, name }) => !query || matchesAccount(account, query) || id.toLowerCase().includes(query) || name.toLowerCase().includes(query))
 })
 const comparison = computed(() => {
   const map = new Map<string, { id: string; name: string; correct: number; wrong: number; failed: number; pending: number; latency: number; count: number; probe: TestRecord | null }>()
@@ -116,10 +124,37 @@ function adoptHistory(history: History) {
   evicted.value = history.evicted
   historyVersion.value = history.version ?? null
   historyError.value = ''
-  if (!records.value.some(r => r.account_id === historyDeleteAccountId.value)) historyDeleteAccountId.value = ''
 }
 const historyLoading = ref(false)
-const pageLoading = computed(() => loading.value || (historyLoading.value && ['home', 'history', 'errors'].includes(tab.value)))
+const onDashboard = computed(() => tab.value === 'home' || tab.value === 'errors')
+async function refreshHidden() {
+  if (hiddenLoading.value || changingId.value) return
+  hiddenLoading.value = true
+  try {
+    const result = await request<{ ids: string[] }>('hidden-accounts')
+    if (!Array.isArray(result.ids)) throw new Error('隐藏名单读取失败，请刷新页面')
+    hiddenIds.value = new Set(result.ids)
+    hiddenError.value = ''
+  } catch (e) { hiddenError.value = (e as Error).message }
+  finally { hiddenLoading.value = false }
+}
+function manageHidden() {
+  hiddenSearch.value = ''
+  showDialog(hiddenDialog.value)
+}
+async function changeVisibility(id: string, hidden: boolean) {
+  if (changingId.value || hiddenLoading.value) return
+  changingId.value = id
+  notice.value = ''; hiddenError.value = ''
+  try {
+    const result = await request<{ ids: string[] }>('hidden-accounts', { account_id: id, hidden })
+    hiddenIds.value = new Set(result.ids)
+    if (hidden) notice.value = '已从降智中心和最近报错隐藏，定时监控不受影响'
+    else if (!hiddenIds.value.size) hiddenDialog.value?.close()
+  } catch (e) { hiddenError.value = (e as Error).message }
+  finally { changingId.value = '' }
+}
+const pageLoading = computed(() => loading.value || (onDashboard.value && hiddenLoading.value) || (historyLoading.value && ['home', 'history', 'errors'].includes(tab.value)))
 let historyRequest = 0
 async function refreshHistory() {
   const version = ++historyRequest
@@ -140,44 +175,40 @@ async function showDetail(record: TestRecord) {
   await nextTick()
   showDialog(dialog.value)
 }
-function openHistoryDelete() {
-  if (pageLoading.value || running.value || historyError.value) return
-  const account = historyAccountOptions.value.find(option => option.id === historyDeleteAccountId.value)
+function openHistoryDelete(id: string) {
+  if (pageLoading.value || running.value || historyError.value || historyDeleteTarget.value) return
+  const account = historyAccounts.value.get(id)
   if (!account) return
-  historyDeleteTargetId.value = account.id
-  historyDeleteName.value = account.name
-  historyDeleteExpectedVersion.value = historyVersion.value
-  historyDeleteCount.value = account.count
-  historyDeleteError.value = ''; historyDeleteStale.value = false; historyDeleteOpen.value = true
+  // 冻结当前账号的全部历史条数和版本，不根据搜索结果或跨组重复行计数
+  historyDeleteTarget.value = { ...account, email: directory.value.get(id)?.email, version: historyVersion.value }
+  historyDeleteError.value = ''; historyDeleteStale.value = false
   void nextTick(() => showDialog(historyDeleteDialog.value))
 }
 function closeHistoryDelete(force = false) {
   if (!force && (loading.value || running.value)) return
   historyDeleteDialog.value?.close()
-  historyDeleteOpen.value = false
+  historyDeleteTarget.value = null
   historyDeleteError.value = ''
 }
 async function deleteHistory() {
-  if (loading.value || running.value || historyDeleteStale.value || !historyDeleteTargetId.value) return
+  const target = historyDeleteTarget.value
+  if (loading.value || running.value || historyDeleteStale.value || !target) return
   historyDeleteError.value = ''; loading.value = true
-  const deletedAccountId = historyDeleteTargetId.value
   try {
     const result = await request<HistoryDeleteResult>('history/delete', {
-      account_id: deletedAccountId, expected_version: historyDeleteExpectedVersion.value,
+      account_id: target.id, expected_version: target.version,
     })
     adoptHistory(result.history)
-    if (current.value?.account_id === deletedAccountId) current.value = null
+    if (current.value?.account_id === target.id) current.value = null
     closeHistoryDelete(true)
-    historyDeleteAccountId.value = ''
     notice.value = `已清除 ${result.deleted} 条历史记录`
   } catch (e) {
     const failure = e as Error & { status?: number }
     if (failure.status === 409) {
       historyDeleteStale.value = true
-      historyDeleteAccountId.value = ''
       const refreshError = await refreshHistory()
       if (refreshError) { historyDeleteError.value = `历史已变化，刷新失败：${refreshError.message}`; return }
-      historyDeleteError.value = '历史记录已变化，已刷新列表，请关闭后重新选择并确认清除'
+      historyDeleteError.value = '历史记录已变化，已刷新列表，请关闭后重新确认'
     } else historyDeleteError.value = failure.message
   } finally { loading.value = false }
 }
@@ -206,6 +237,7 @@ async function reload() {
   if (loading.value || running.value || bankSaving.value) return
   error.value = ''; loading.value = true
   // 账号和 Key 就绪即可使用测试表单，历史记录不阻塞模型目录
+  if (onDashboard.value) void refreshHidden()
   if (tab.value !== 'monitor' && tab.value !== 'bank') void refreshHistory()
   try {
     await refreshCatalog()
@@ -217,6 +249,7 @@ function navigate(next: Tab) {
   if (running.value || bankSaving.value || tab.value === next) return
   notice.value = ''; tab.value = next
   if (!catalog.value.version && !loading.value) { void reload(); return }
+  if (onDashboard.value) void refreshHidden()
   if (next === 'new') {
     if (!loading.value) void loadModels()
   } else if (next !== 'bank' && next !== 'monitor' && !historyLoading.value) {
@@ -309,7 +342,12 @@ onMounted(reload)
     <div v-if="error" class="alert error" role="alert">{{ error }}</div>
     <div v-if="historyError && tab !== 'monitor' && tab !== 'bank'" class="alert error" role="alert">{{ historyError }}</div>
     <div v-if="notice && tab !== 'monitor'" class="alert success" role="status">{{ notice }}</div>
-    <QualityView v-if="tab === 'home' || tab === 'errors'" :key="tab" :page="tab" :accounts="catalog.accounts" :records="records" :loading="pageLoading" @detail="showDetail" @probe="prepareProbe" @monitor="navigate('monitor')" />
+    <div v-if="onDashboard && hiddenError" class="alert error" role="alert">{{ hiddenError }}</div>
+    <p v-if="onDashboard && !hiddenIds && hiddenLoading" class="empty" role="status">正在加载</p>
+    <QualityView v-if="hiddenIds && (tab === 'home' || tab === 'errors')" :key="tab" :page="tab" :accounts="catalog.accounts" :records="records" :loading="pageLoading"
+      :hidden-ids="hiddenIds" :changing-id="changingId" :actions-disabled="!!historyError || !!hiddenError"
+      @hide="changeVisibility($event, true)" @manage-hidden="manageHidden" @clear="openHistoryDelete"
+      @detail="showDetail" @probe="prepareProbe" @monitor="navigate('monitor')" />
     <MonitorPanel v-else-if="tab === 'monitor'" :accounts="catalog.accounts" :keys="catalog.keys" :catalog-loading="loading" @refresh="reload" @detail="showDetail" />
     <section v-else-if="tab === 'bank'" class="panel">
       <div class="section-head">
@@ -408,31 +446,44 @@ onMounted(reload)
         <span>操作</span>
       </div>
       <div v-for="r in pageRecords" :key="r.id" class="record-line">
-        <AccountIdentity :account="directory.get(r.account_id)" :fallback="r.account_name || r.account_id" />
+        <div>
+          <AccountIdentity :account="directory.get(r.account_id)" :fallback="r.account_name || r.account_id" />
+          <small v-if="!directory.has(r.account_id)" class="muted">ID：{{ r.account_id }}</small>
+        </div>
         <div><span class="record-title">{{ r.question_title || (r.metrics.source === 'scheduled' ? '定时探针' : '门票探针') }}</span><small>{{ r.model }}{{ r.mode === 'question' ? ` · ${r.effort}` : '' }}</small></div>
         <div><span class="badge" :class="resultView(r).className">{{ resultView(r).label }}</span><small v-if="resultView(r).attempts">{{ resultView(r).attempts }}</small></div>
         <div class="muted record-time">{{ time(r.started_at_ms) }}<small>{{ seconds(r.latency_ms) }}</small></div>
-        <button class="text-button" @click="showDetail(r)">详情</button>
+        <div class="record-actions">
+          <button class="text-button" @click="showDetail(r)">详情</button>
+          <button v-if="tab === 'history'" class="text-button clear-history" :aria-label="`清空历史：${r.account_id}`" :disabled="pageLoading || running || !!historyError" @click="openHistoryDelete(r.account_id)">清空历史</button>
+        </div>
       </div>
       <p v-if="!displayedRecords.length" class="empty">{{ pageLoading ? '正在加载' : records.length && tab === 'history' ? '没有匹配的测试记录' : '暂无测试结果' }}</p>
       <div v-if="pageCount > 1" class="inline pages"><button :disabled="page === 1" @click="page--">上一页</button>{{ page }} / {{ pageCount }}<button :disabled="page === pageCount" @click="page++">下一页</button></div>
-      <div v-if="tab === 'history' && records.length" class="runbar danger-zone">
-        <strong>按账号清除历史</strong>
-        <div class="inline">
-          <select v-model="historyDeleteAccountId" aria-label="选择要清除历史的账号" :disabled="pageLoading || running || !historyAccountOptions.length">
-            <option value="">请选择账号</option><option v-for="option in historyAccountOptions" :key="option.id" :value="option.id">{{ option.name }} · {{ directory.get(option.id)?.email || option.id }} · {{ option.count }} 条</option>
-          </select>
-          <button class="danger" :disabled="pageLoading || running || !!historyError || !historyDeleteAccountId" @click="openHistoryDelete">清除历史</button>
-        </div>
-      </div>
     </section>
-    <dialog ref="historyDeleteDialog" class="dialog history-delete" aria-labelledby="history-delete-title" aria-describedby="history-delete-description" @close="historyDeleteOpen = false" @cancel="loading && $event.preventDefault()">
-      <template v-if="historyDeleteOpen">
-        <div class="section-head"><strong id="history-delete-title">清除账号历史</strong><button :disabled="loading" @click="closeHistoryDelete()">关闭</button></div>
-        <p id="history-delete-description">确认清除「{{ historyDeleteName }}」的全部保留测试历史（{{ historyDeleteCount }} 条）？</p>
-        <p class="muted">{{ historyDeleteTargetId }} · 包括旧失败和未确认记录，不会自动重测<br>保留宿主账号、题库、监控任务及执行次数，清除后不可恢复</p>
+    <dialog v-if="hiddenIds && onDashboard" ref="hiddenDialog" class="dialog hidden-dialog" aria-labelledby="hidden-title" @cancel="changingId && $event.preventDefault()">
+      <div class="section-head"><strong id="hidden-title">已隐藏账号 · {{ hiddenIds.size }}</strong><button :disabled="!!changingId" @click="hiddenDialog?.close()">关闭</button></div>
+      <p class="muted">仅从降智中心和最近报错隐藏，不影响定时监控和测试记录</p>
+      <input v-model="hiddenSearch" type="search" aria-label="搜索已隐藏账号" placeholder="搜索账号、邮箱或 ID">
+      <div v-if="hiddenError" class="alert error" role="alert">{{ hiddenError }}</div>
+      <div class="hidden-list">
+        <div v-for="item in hiddenAccounts" :key="item.id">
+          <div><AccountIdentity :account="item.account" :fallback="item.name" /><small class="muted">ID：{{ item.id }}</small></div>
+          <button class="text-button" :disabled="!!changingId || hiddenLoading" :aria-label="`恢复账号 ${item.id}`" @click="changeVisibility(item.id, false)">{{ changingId === item.id ? '恢复中' : '恢复' }}</button>
+        </div>
+        <p v-if="!hiddenAccounts.length && !hiddenError" class="empty">{{ hiddenLoading ? '正在加载' : hiddenIds.size ? '没有匹配的账号' : '暂无隐藏账号' }}</p>
+      </div>
+    </dialog>
+    <dialog ref="historyDeleteDialog" class="dialog history-delete" aria-labelledby="history-delete-title" aria-describedby="history-delete-description" @close="historyDeleteTarget = null" @cancel="loading && $event.preventDefault()">
+      <template v-if="historyDeleteTarget">
+        <div class="section-head"><strong id="history-delete-title">清空账号历史</strong><button :disabled="loading" @click="closeHistoryDelete()">关闭</button></div>
+        <strong>{{ historyDeleteTarget.name }}</strong>
+        <div v-if="historyDeleteTarget.email && historyDeleteTarget.email !== historyDeleteTarget.name" class="muted">{{ historyDeleteTarget.email }}</div>
+        <p class="muted">ID：{{ historyDeleteTarget.id }}</p>
+        <p id="history-delete-description">确认清空该账号全部 {{ historyDeleteTarget.count }} 条测试记录？包括筛选外的探针和题目记录，清空后不可恢复</p>
+        <p class="muted">保留宿主账号、题库、监控任务和执行次数</p>
         <div v-if="historyDeleteError" class="alert error" role="alert">{{ historyDeleteError }}</div>
-        <div class="runbar"><button :disabled="loading" @click="closeHistoryDelete()">取消</button><button class="danger" :disabled="loading || historyDeleteStale" @click="deleteHistory">{{ loading ? '清除中' : historyDeleteStale ? '请重新选择' : '确认清除' }}</button></div>
+        <div class="runbar"><button :disabled="loading" @click="closeHistoryDelete()">取消</button><button class="danger" :disabled="loading || historyDeleteStale" @click="deleteHistory">{{ loading ? '清空中' : historyDeleteStale ? '请重新确认' : '确认清空' }}</button></div>
       </template>
     </dialog>
     <dialog ref="dialog" class="dialog" aria-labelledby="detail-title" @close="current = null">

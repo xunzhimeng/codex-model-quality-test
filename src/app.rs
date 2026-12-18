@@ -29,6 +29,7 @@ type Response = TypedReply<ManagementResponse>;
 pub struct App {
     pub monitor: monitor::Monitor,
     history: AsyncMutex<()>,
+    visibility: AsyncMutex<()>,
     bank: AsyncMutex<()>,
     slots: Arc<Semaphore>,
     accounts: Arc<Mutex<BTreeSet<String>>>,
@@ -38,6 +39,7 @@ impl Default for App {
         Self {
             monitor: monitor::Monitor::default(),
             history: AsyncMutex::new(()),
+            visibility: AsyncMutex::new(()),
             bank: AsyncMutex::new(()),
             slots: Arc::new(Semaphore::new(4)),
             accounts: Arc::default(),
@@ -131,6 +133,20 @@ struct BankRequest {
 struct DeleteHistoryRequest {
     account_id: String,
     expected_version: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountVisibilityRequest {
+    account_id: String,
+    hidden: bool,
+}
+
+fn validate_account_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+        return Err("账号标识无效".into());
+    }
+    Ok(())
 }
 
 pub fn json_response(status: u16, value: &impl Serialize) -> Result<Response, String> {
@@ -275,14 +291,22 @@ impl App {
                     &json!({"records":history.records,"evicted":history.evicted,"version":version}),
                 )
             }
+            ("GET", "hidden-accounts") => {
+                let (hidden, _) = store::HiddenAccounts::load(host).await?;
+                json_response(200, &hidden)
+            }
+            ("POST", "hidden-accounts") => {
+                let request: AccountVisibilityRequest = decode(&call.payload)?;
+                validate_account_id(&request.account_id)?;
+                // 在实例内串行合并单个账号的变更，不用某个页面的旧名单覆盖其他管理员
+                let _guard = self.visibility.lock().await;
+                let hidden =
+                    store::HiddenAccounts::change(host, request.account_id, request.hidden).await?;
+                json_response(200, &hidden)
+            }
             ("POST", "history/delete") => {
                 let request: DeleteHistoryRequest = decode(&call.payload)?;
-                if request.account_id.is_empty()
-                    || request.account_id.len() > 128
-                    || request.account_id.chars().any(char::is_control)
-                {
-                    return Err("账号标识无效".into());
-                }
+                validate_account_id(&request.account_id)?;
                 // 与测试使用同一账号锁，并先锁账号再锁历史；删除不影响其他账号执行。
                 let _account = self.lock_account(&request.account_id)?;
                 let _guard = self.history.lock().await;

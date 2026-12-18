@@ -7,15 +7,26 @@ import { dashboardAccount, groupsFor, inGroup, matchesAccount } from './director
 import GroupSummary from './GroupSummary.vue'
 import { matchesQuality, qualityGroups, qualityResult, qualityRows, qualityStates, sources, stateLabel, type QualityPage } from './quality'
 
-const props = defineProps<{ page: QualityPage; accounts: Account[]; records: TestRecord[]; loading: boolean }>()
-const emit = defineEmits<{ detail: [record: TestRecord]; probe: [accountId: string, model?: string]; monitor: [] }>()
+const props = defineProps<{
+  page: QualityPage; accounts: Account[]; records: TestRecord[]; loading: boolean
+  hiddenIds: ReadonlySet<string>; changingId: string; actionsDisabled: boolean
+}>()
+const emit = defineEmits<{
+  detail: [record: TestRecord]; probe: [accountId: string, model?: string]; monitor: []
+  hide: [accountId: string]; clear: [accountId: string]; manageHidden: []
+}>()
 const query = ref(''), group = ref(''), source = ref(''), status = ref('')
 const home = computed(() => props.page === 'home')
-const accounts = computed(() => props.accounts.map(dashboardAccount))
+const accounts = computed(() => props.accounts.filter(account => !props.hiddenIds.has(account.id)).map(dashboardAccount))
+const records = computed(() => props.records.filter(record => !props.hiddenIds.has(record.account_id)))
+// 只有题目测试的账号仍显示为未测，但有历史可清空
+const historyIds = computed(() => new Set(records.value.map(record => record.account_id)))
+const actionsLocked = computed(() => props.loading || props.actionsDisabled || !!props.changingId)
+function fallbackName(id: string, name?: string) { return name && name !== id ? `${name} · ${id}` : id }
 const groups = computed(() => groupsFor(accounts.value))
 const byGroup = ref(true)
 const grouped = computed(() => home.value && byGroup.value)
-const rows = computed(() => qualityRows(props.page, props.records, accounts.value))
+const rows = computed(() => qualityRows(props.page, records.value, accounts.value))
 const matching = computed(() => rows.value.filter(row =>
   (!source.value || row.source === source.value) && inGroup(row.account, group.value)
   && (matchesQuality(row, query.value) || matchesAccount(row.account, query.value))))
@@ -65,11 +76,14 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
       </div>
       <strong v-else>最近报错</strong>
       <span v-if="loading" class="muted" role="status">正在加载</span>
-      <div v-if="home && (rows.length || !loading)" class="inline">
-        <button class="text-button" @click="emit('monitor')">查看监控</button>
-        <button class="primary" :disabled="loading && !accounts.length" @click="emit('probe', '')">新建探针</button>
-      </div>
       <span v-if="!home" class="muted">仅统计插件保留的调用失败和未取得判定记录</span>
+      <div class="inline">
+        <button class="text-button" aria-haspopup="dialog" @click="emit('manageHidden')">已隐藏 {{ hiddenIds.size }}</button>
+        <template v-if="home && (rows.length || !loading)">
+          <button class="text-button" @click="emit('monitor')">查看监控</button>
+          <button class="primary" :disabled="loading && !accounts.length" @click="emit('probe', '')">新建探针</button>
+        </template>
+      </div>
     </div>
     <template v-if="rows.length">
       <div class="control-bar">
@@ -99,7 +113,7 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
           <div class="member-grid">
             <article v-for="member in bucket.rows" :key="member.id" class="member">
               <div class="member-head">
-                <AccountIdentity :account="member.account" :fallback="member.probes[0]?.record.account_name || member.id" />
+                <AccountIdentity :account="member.account" :fallback="fallbackName(member.id, member.probes[0]?.record.account_name)" />
                 <button v-if="member.account?.enabled && member.account.probe_supported" class="text-button retest-btn"
                   :disabled="loading" @click="emit('probe', member.id)">新建探针</button>
               </div>
@@ -109,6 +123,12 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
                 <span>{{ record.model }}<small class="num">{{ sourceLabel }} · {{ time(record) }}</small></span>
                 <span class="badge" :class="result.className">{{ result.label }}</span>
               </button>
+              <div class="inline actions">
+                <button v-if="member.account" class="text-button" :disabled="actionsLocked"
+                  :aria-label="`隐藏账号 ${member.id}`" @click="emit('hide', member.id)">{{ changingId === member.id ? '隐藏中' : '隐藏' }}</button>
+                <button v-if="historyIds.has(member.id)" class="danger" :disabled="actionsLocked"
+                  :aria-label="`清空历史：${member.id}`" @click="emit('clear', member.id)">清空历史</button>
+              </div>
             </article>
           </div>
           <div v-if="bucket.count > 1" class="inline pages">
@@ -126,7 +146,7 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
           <span>操作</span>
         </div>
         <article v-for="row in pageRows" :key="row.record?.id ?? `untested:${row.id}`" class="entry">
-          <AccountIdentity :account="row.account" :fallback="row.record?.account_name || row.id" />
+          <AccountIdentity :account="row.account" :fallback="fallbackName(row.id, row.record?.account_name)" />
           <div class="entry-model">
             <strong>{{ row.record?.model || '—' }}</strong>
             <small v-if="row.record" class="num">{{ row.sourceLabel }} · {{ time(row.record) }}</small>
@@ -144,6 +164,10 @@ function time(record: TestRecord) { return new Date(record.started_at_ms).toLoca
             <button v-if="row.record" class="text-button" @click="emit('detail', row.record)">详情</button>
             <button v-if="home && row.account?.enabled && row.account.probe_supported"
               class="text-button retest-btn" :disabled="loading" @click="emit('probe', row.id, row.record?.model)">{{ row.record ? '去复测' : '新建探针' }}</button>
+            <button v-if="row.account" class="text-button" :disabled="actionsLocked"
+              :aria-label="`隐藏账号 ${row.id}`" @click="emit('hide', row.id)">{{ changingId === row.id ? '隐藏中' : '隐藏' }}</button>
+            <button v-if="historyIds.has(row.id)" class="danger" :disabled="actionsLocked"
+              :aria-label="`清空历史：${row.id}`" @click="emit('clear', row.id)">清空历史</button>
           </div>
         </article>
       </template>
@@ -213,7 +237,7 @@ i.failed { background: var(--danger); }
 i.inconclusive { background: transparent; box-shadow: inset 0 0 0 2px var(--muted); }
 .entry-head {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.05fr) minmax(170px, 0.85fr) 114px;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.05fr) minmax(170px, 0.85fr) 206px;
   gap: 12px;
   padding: 7px 12px;
   font-size: 12px;
@@ -225,7 +249,7 @@ i.inconclusive { background: transparent; box-shadow: inset 0 0 0 2px var(--mute
 .entry-head > :last-child { text-align: right; }
 .entry {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.05fr) minmax(170px, 0.85fr) 114px;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.05fr) minmax(170px, 0.85fr) 206px;
   align-items: center;
   padding: 11px 12px;
   gap: 12px;
@@ -252,7 +276,9 @@ i.inconclusive { background: transparent; box-shadow: inset 0 0 0 2px var(--mute
 .model-detail:hover { background: var(--surface-hover); }
 i.quota_exhausted { background: var(--danger); }
 .counts button.state-quota_exhausted[aria-pressed=true] { background: var(--danger-bg); color: var(--danger); }
-.actions { justify-content: flex-end; gap: 4px; flex-wrap: nowrap; }
+.actions { justify-content: flex-end; gap: 4px; }
+.actions button { padding: 4px 5px; min-height: 28px; white-space: nowrap; }
+.member .actions { margin-top: 6px; }
 .retest-btn { background: var(--tint); font-weight: 550; }
 .retest-btn:hover:not(:disabled) { background: var(--tint-strong); }
 .trail { display: flex; width: 100%; align-items: flex-end; gap: 2px; margin-top: 2px; }

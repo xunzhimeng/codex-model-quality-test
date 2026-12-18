@@ -245,6 +245,10 @@ class Host:
         elif method=='host.state.get':
             assert not body; assert params['namespace']=='quality'
             result={'record':self.states.get(params['key'])}
+        elif method=='host.state.delete':
+            assert not body and params['namespace']=='quality' and params['key']=='hidden_accounts'
+            assert self.states[params['key']]['version']==params['expected_version']
+            del self.states[params['key']];result={'deleted':True}
         elif method=='host.state.put':
             assert not body; key=params['key']; old=self.states.get(key)
             assert params['expected_version']==(old['version'] if old else None)
@@ -468,6 +472,49 @@ class Integration(unittest.TestCase):
     def delete_history(self,account_id='fixture-account',snapshot=None):
         if snapshot is None:snapshot=self.host.call('GET','history')[1]
         return self.host.call('POST','history/delete',{'account_id':account_id,'expected_version':snapshot['version']})
+    def test_hidden_accounts_are_separate_persistent_and_reversible(self):
+        import copy
+        self.configure_monitor(auto_disable=False);self.run_request('fixture-hide-first','probe')
+        self.host.call('POST','questions',{'questions':[],'expected_version':None})
+        before=copy.deepcopy(self.host.states)
+        self.assertEqual(self.host.call('GET','hidden-accounts'),(200,{'ids':[]}))
+        def change(id,hidden):return self.host.call('POST','hidden-accounts',{'account_id':id,'hidden':hidden})
+        self.assertEqual(change('fixture-account',True),(200,{'ids':['fixture-account']}))
+        self.assertEqual(len(self.host.states),4)
+        version=self.host.states['hidden_accounts']['version']
+        self.assertEqual(change('fixture-account',True)[0],200)
+        self.assertEqual(self.host.states['hidden_accounts']['version'],version)
+        self.assertEqual(change('another',True)[1],{'ids':['another','fixture-account']})
+        states=copy.deepcopy(self.host.states)
+        self.host.close();self.host=Host();self.host.states=states
+        self.assertEqual(self.host.call('GET','hidden-accounts')[1],{'ids':['another','fixture-account']})
+        self.assertEqual(change('another',False),(200,{'ids':['fixture-account']}))
+        for key in ['bank','monitor','history']:self.assertEqual(self.host.states[key],before[key])
+        self.assertEqual(self.delete_history()[1]['deleted'],1)
+        self.assertEqual(self.host.call('GET','hidden-accounts')[1]['ids'],['fixture-account'])
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+        self.assertEqual(len(self.host.call('GET','history')[1]['records']),1)
+        self.host.account_exists=False
+        self.assertEqual(change('fixture-account',False),(200,{'ids':[]}))
+        self.assertNotIn('hidden_accounts',self.host.states)
+        self.assertTrue(self.host.account_enabled)
+    def test_hidden_accounts_invalid_request_and_cas_failure_do_not_clear_state(self):
+        for body in [{'account_id':'','hidden':True},{'account_id':'a'*129,'hidden':True},{'account_id':'x'},{'account_id':'x','hidden':0}]:
+            self.assertEqual(self.host.call('POST','hidden-accounts',body)[0],400)
+        self.assertNotIn('hidden_accounts',self.host.states)
+        self.host.call('POST','hidden-accounts',{'account_id':'one','hidden':True})
+        original=self.host.callback
+        def conflict(msg,body):
+            if msg['method'] in ('host.state.put','host.state.delete'):
+                self.host.write({'type':'error','id':msg['id'],'error':{'code':'conflict','message':'private details','send_state':'not_sent'}})
+                return
+            original(msg,body)
+        self.host.callback=conflict
+        for id,hidden in [('two',True),('one',False)]:
+            status,result=self.host.call('POST','hidden-accounts',{'account_id':id,'hidden':hidden})
+            self.assertEqual(status,400);self.assertNotIn('private details',str(result))
+            self.assertEqual(self.host.call('GET','hidden-accounts')[1],{'ids':['one']})
     def test_delete_account_history_preserves_other_records_bank_monitor_and_counters(self):
         import copy
         self.configure_monitor(auto_disable=False);self.due();self.host.call('plugin.reconcile',stage='maintenance')

@@ -35,6 +35,8 @@ fn registration() -> ManagementRegistration {
             ("POST", "models"),
             ("GET", "history"),
             ("POST", "history/delete"),
+            ("GET", "hidden-accounts"),
+            ("POST", "hidden-accounts"),
             ("POST", "questions"),
             ("POST", "run"),
             ("GET", "monitor"),

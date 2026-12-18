@@ -64,12 +64,17 @@ function appWithHistory() {
   return app
 }
 
-test('历史账号下拉去重且目录名称优先，保留已从宿主删除的账号', () => {
+test('按账号 ID 区分同名历史和已移除账号，不受列表搜索筛选影响', () => {
   const app = appWithHistory()
-  assert.deepEqual(app.historyAccountOptions.value, [
+  app.records.value.push(record('different-id', '目录名称'))
+  app.search.value = 'old'
+  assert.deepEqual([...app.historyAccounts.value.values()], [
     { id: 'catalog-account', name: '目录名称', count: 1 },
     { id: 'deleted-account', name: '已删除账号', count: 2 },
+    { id: 'different-id', name: '目录名称', count: 1 },
   ])
+  app.openHistoryDelete('different-id')
+  assert.equal(app.historyDeleteTarget.value.id, 'different-id')
 })
 
 test('清除历史使用打开时的账号、版本和数量快照，成功更新历史并关闭相同账号详情', async () => {
@@ -77,15 +82,13 @@ test('清除历史使用打开时的账号、版本和数量快照，成功更�
   requestCalls.length = 0
   const current = app.records.value[1]
   app.current.value = current
-  app.historyDeleteAccountId.value = 'deleted-account'
-  app.openHistoryDelete({ currentTarget: { isConnected: false } })
-
-  assert.equal(app.historyDeleteExpectedVersion.value, 7)
-  assert.equal(app.historyDeleteCount.value, 2)
-  assert.equal(app.historyDeleteOpen.value, true)
-  // 弹窗打开后选项变化不能改变已经确认的删除目标和名称。
-  app.historyDeleteAccountId.value = 'catalog-account'
-  assert.equal(app.historyDeleteName.value, '已删除账号')
+  app.openHistoryDelete('deleted-account')
+  assert.equal(app.historyDeleteTarget.value.version, 7)
+  assert.equal(app.historyDeleteTarget.value.count, 2)
+  // 弹窗打开后变化的列表不能改变已经确认的删除目标和名称
+  app.records.value[1].account_name = '变更后的别称'
+  app.openHistoryDelete('catalog-account')
+  assert.equal(app.historyDeleteTarget.value.name, '已删除账号')
 
   let payload
   nextResponse = { deleted: 2, history: { records: [app.records.value[0]], evicted: 3, version: 8 } }
@@ -96,15 +99,14 @@ test('清除历史使用打开时的账号、版本和数量快照，成功更�
   assert.equal(app.evicted.value, 3)
   assert.equal(app.historyVersion.value, 8)
   assert.equal(app.current.value, null)
-  assert.equal(app.historyDeleteOpen.value, false)
+  assert.equal(app.historyDeleteTarget.value, null)
   assert.equal(app.notice.value, '已清除 2 条历史记录')
 })
 
 test('历史CAS冲突刷新后必须重新确认，不会静默重试删除', async () => {
   const app = appWithHistory()
   requestCalls.length = 0
-  app.historyDeleteAccountId.value = 'deleted-account'
-  app.openHistoryDelete({ currentTarget: { isConnected: false } })
+  app.openHistoryDelete('deleted-account')
   const conflict = new Error('测试记录已变化，请刷新并重新确认清除')
   conflict.status = 409
   nextResponse = conflict
@@ -120,9 +122,11 @@ test('历史CAS冲突刷新后必须重新确认，不会静默重试删除', as
   assert.equal(calls, 2)
   assert.equal(app.historyVersion.value, 9)
   assert.equal(app.historyDeleteStale.value, true)
-  assert.match(app.historyDeleteError.value, /请关闭后重新选择并确认清除/)
+  assert.match(app.historyDeleteError.value, /请关闭后重新确认/)
 
-  assert.equal(app.historyDeleteOpen.value, true)
+  assert.equal(app.historyDeleteTarget.value.id, 'deleted-account')
+  await app.deleteHistory()
+  assert.equal(calls, 2)
 })
 
 test('显式transport才展示网络路径，旧探针记录未提供时不猜测', async () => {
@@ -135,4 +139,36 @@ test('显式transport才展示网络路径，旧探针记录未提供时不猜�
   assert.match(host, /网络路径：宿主指定账号 · 不绑定客户端 Key/)
   assert.doesNotMatch(host, /免费|账单|不计费/)
   assert.doesNotMatch(legacy, /网络路径：/)
+})
+
+
+test('隐藏只同步名单，恢复失败时保留原名单，测试记录始终可见', async () => {
+  const app = appWithHistory()
+  requestCalls.length = 0
+  api.request = async (path, body) => {
+    requestCalls.push({ path, body })
+    if (body && !body.hidden) throw new Error('隐藏名单保存未确认，请刷新后核对')
+    return { ids: ['catalog-account'] }
+  }
+  await app.changeVisibility('catalog-account', true)
+  assert.deepEqual(requestCalls[0], { path: 'hidden-accounts', body: { account_id: 'catalog-account', hidden: true } })
+  assert.equal(app.displayedRecords.value.length, 3)
+  assert.equal(app.historyVersion.value, 7)
+  await app.changeVisibility('catalog-account', false)
+  assert.deepEqual([...app.hiddenIds.value], ['catalog-account'])
+  assert.match(app.hiddenError.value, /保存未确认/)
+  assert.equal(app.changingId.value, '')
+})
+
+test('首次读取失败不使用空名单，后续刷新失败保留已确认名单', async () => {
+  const app = appWithHistory()
+  api.request = async () => { throw new Error('读取失败') }
+  await app.refreshHidden()
+  assert.equal(app.hiddenIds.value, undefined)
+  api.request = async () => ({ ids: ['catalog-account'] })
+  await app.refreshHidden()
+  assert.equal(app.hiddenError.value, '')
+  api.request = async () => { throw new Error('读取失败') }
+  await app.refreshHidden()
+  assert.deepEqual([...app.hiddenIds.value], ['catalog-account'])
 })

@@ -94,6 +94,7 @@ async function manual(keys) {
     calls.push([path, body])
     if (path === 'catalog') return { keys, accounts: [{ id: 'a', enabled: true, probe_supported: true, groups: [] }], questions: [{ id: 'q' }], version: 'v1' }
     if (path === 'history') return { records: [] }
+    if (path === 'hidden-accounts') return { ids: [] }
     if (path === 'models') return { models: ['visible'] }
     if (path === 'run') return { record: { id: 'record', status: 'healthy' } }
   }

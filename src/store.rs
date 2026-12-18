@@ -1,7 +1,10 @@
+//! 封装插件状态的版本化读写、容量限制和测试历史保留规则
 use crate::questions::Question;
 use gateway_plugin_sdk::{
     Frame, Message,
-    call::host::{StateGetRequest, StateGetResult, StatePutRequest},
+    call::host::{
+        StateDeleteRequest, StateDeleteResult, StateGetRequest, StateGetResult, StatePutRequest,
+    },
     client::{HostClient, validate_frame},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -111,6 +114,60 @@ pub async fn put(
         .await
         .map_err(|_| "状态写入未确认，请查询历史后再操作")?;
     Ok(())
+}
+
+// 隐藏是实例级展示偏好，独立于测试历史和监控任务的容量与版本
+#[derive(Default, Serialize, Deserialize)]
+pub struct HiddenAccounts {
+    pub ids: std::collections::BTreeSet<String>,
+}
+
+impl HiddenAccounts {
+    const KEY: &'static str = "hidden_accounts";
+
+    pub async fn load(host: &HostClient) -> Result<(Self, Option<u64>), String> {
+        get(host, Self::KEY)
+            .await
+            .map_err(|_| "隐藏名单读取失败，请刷新页面".into())
+    }
+
+    pub async fn change(host: &HostClient, id: String, hidden: bool) -> Result<Self, String> {
+        let (mut accounts, version) = Self::load(host).await?;
+        let changed = if hidden {
+            accounts.ids.insert(id)
+        } else {
+            accounts.ids.remove(&id)
+        };
+        if !changed {
+            return Ok(accounts);
+        }
+        let failure = "隐藏名单保存未确认，请刷新后核对";
+        if accounts.ids.is_empty() {
+            // 恢复最后一个账号时释放第四个存储位置，便于回退旧版
+            let result: StateDeleteResult = metadata_call(
+                host,
+                "host.state.delete",
+                &StateDeleteRequest {
+                    namespace: "quality".into(),
+                    key: Self::KEY.into(),
+                    expected_version: version.ok_or(failure)?,
+                },
+            )
+            .await
+            .map_err(|_| failure)?;
+            if !result.deleted {
+                return Err(failure.into());
+            }
+        } else {
+            if state_metadata_bytes(Self::KEY, &accounts)? > STATE_FRAME_BUDGET {
+                return Err("隐藏名单已满，请先恢复部分账号".into());
+            }
+            put(host, Self::KEY, &accounts, version)
+                .await
+                .map_err(|_| failure)?;
+        }
+        Ok(accounts)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
