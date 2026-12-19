@@ -14,6 +14,7 @@ use transport::Attempt;
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const MAX_BODY: usize = 1024 * 1024;
+const MAX_COOKIE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Serialize)]
@@ -123,8 +124,8 @@ pub async fn run(
     )
     .await;
     let mut final_result = match prepared {
-        Ok(Ok((connection, headers))) => {
-            transport = Some(connection.transport);
+        Ok(Ok((client, chosen_transport, headers, account_cookies))) => {
+            transport = Some(chosen_transport);
             let mut result = Err(Failure::new("timeout", "探针超时", true));
             for number in 1..=MAX_ATTEMPTS {
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -133,10 +134,17 @@ pub async fn run(
                     break;
                 }
                 let attempt_start = Instant::now();
-                let mut attempt = Attempt::new(&connection.client);
+                let mut attempt = Attempt::new(&client);
                 let outcome = tokio::time::timeout(
                     attempt_budget.min(remaining),
-                    execute(&mut attempt, &headers, model, number, &mut rounds),
+                    execute(
+                        &mut attempt,
+                        &headers,
+                        &account_cookies,
+                        model,
+                        number,
+                        &mut rounds,
+                    ),
                 )
                 .await;
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -245,31 +253,71 @@ async fn prepare<'a>(
     account: &'a AuthRuntimeAccount,
     proxy_required: bool,
     internal: bool,
-) -> Result<(proxy_transport::Connection<'a>, HeaderMap), Failure> {
+) -> Result<
+    (
+        proxy_transport::Transport<'a>,
+        &'static str,
+        HeaderMap,
+        Vec<(String, String)>,
+    ),
+    Failure,
+> {
     eligibility(account)?;
     let profile = host
         .service::<PreviewClientProfile>(("openai".into(), None))
         .await
         .map_err(|_| "宿主OpenAI客户端身份读取失败，未发送探针")?;
     let mut headers = identity_headers(&profile)?;
-    let connection = proxy_transport::connection(host, account, proxy_required, internal).await?;
-    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", connection.token))
+    let proxy_transport::Connection {
+        client,
+        token,
+        upstream_id,
+        installation_id,
+        cookies,
+        transport,
+    } = proxy_transport::connection(host, account, proxy_required, internal).await?;
+    apply_connection_headers(
+        &mut headers,
+        &token,
+        &upstream_id,
+        installation_id.as_deref(),
+    )?;
+    // 令牌与标识写入请求头后立即释放原字符串，不在整轮探针状态中继续持有
+    drop(token);
+    drop(upstream_id);
+    drop(installation_id);
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+    Ok((client, transport, headers, cookies))
+}
+
+fn apply_connection_headers(
+    headers: &mut HeaderMap,
+    token: &str,
+    upstream_id: &str,
+    installation_id: Option<&str>,
+) -> Result<(), String> {
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| "账号访问令牌无法用于请求头，未发送探针")?;
     authorization.set_sensitive(true);
     headers.insert("authorization", authorization);
     headers.insert(
         "chatgpt-account-id",
-        HeaderValue::from_str(&connection.upstream_id)
-            .map_err(|_| "账号上游标识无法用于请求头，未发送探针")?,
+        HeaderValue::from_str(upstream_id).map_err(|_| "账号上游标识无法用于请求头，未发送探针")?,
     );
-    headers.insert("content-type", HeaderValue::from_static("application/json"));
-    headers.insert("accept", HeaderValue::from_static("text/event-stream"));
-    Ok((connection, headers))
+    if let Some(id) = installation_id.filter(|id| !id.is_empty())
+        && let Ok(mut value) = HeaderValue::from_str(id)
+    {
+        value.set_sensitive(true);
+        headers.insert("x-codex-installation-id", value);
+    }
+    Ok(())
 }
 
 async fn execute(
     client: &mut Attempt<'_>,
     headers: &HeaderMap,
+    account_cookies: &[(String, String)],
     model: &str,
     attempt: u32,
     rounds: &mut Vec<Round>,
@@ -279,7 +327,16 @@ async fn execute(
         phase: "首轮获取门票".into(),
         ..Round::default()
     });
-    let first = measured_shot(client, headers, model, "", &[], rounds.last_mut().unwrap()).await?;
+    let first = measured_shot(
+        client,
+        headers,
+        model,
+        "",
+        account_cookies,
+        &[],
+        rounds.last_mut().unwrap(),
+    )
+    .await?;
     if first.ticket.is_empty() {
         return Err(Failure::new(
             "missing_ticket",
@@ -297,6 +354,7 @@ async fn execute(
         headers,
         model,
         &first.ticket,
+        account_cookies,
         &first.cookies,
         rounds.last_mut().unwrap(),
     )
@@ -338,17 +396,61 @@ fn new_ticket(first: &str, second: &str) -> bool {
     !second.is_empty() && second != first
 }
 
+fn merge_cookie_header(
+    account_cookies: &[(String, String)],
+    routing_cookies: &[String],
+) -> Option<String> {
+    let mut entries: Vec<(&str, &str)> = account_cookies
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    for pair in routing_cookies {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if let Some(existing) = entries.iter_mut().find(|(key, _)| *key == name) {
+            existing.1 = value;
+        } else {
+            entries.push((name, value));
+        }
+    }
+    let mut header = String::new();
+    for (name, value) in entries {
+        let extra = if header.is_empty() { 0 } else { 2 } + name.len() + 1 + value.len();
+        if header.len().saturating_add(extra) > MAX_COOKIE_HEADER_BYTES {
+            continue;
+        }
+        if !header.is_empty() {
+            header.push_str("; ");
+        }
+        header.push_str(name);
+        header.push('=');
+        header.push_str(value);
+    }
+    (!header.is_empty()).then_some(header)
+}
+
 async fn measured_shot(
     client: &mut Attempt<'_>,
     headers: &HeaderMap,
     model: &str,
     ticket: &str,
-    cookies: &[String],
+    account_cookies: &[(String, String)],
+    routing_cookies: &[String],
     round: &mut Round,
 ) -> Result<Shot, Failure> {
     let start = Instant::now();
     round.started = Some(start);
-    let result = shot(client, headers, model, ticket, cookies, round).await;
+    let result = shot(
+        client,
+        headers,
+        model,
+        ticket,
+        account_cookies,
+        routing_cookies,
+        round,
+    )
+    .await;
     round.elapsed_ms = elapsed_ms(start);
     if let Err(error) = &result {
         round.error = Some(error.message.clone());
@@ -361,7 +463,8 @@ async fn shot(
     headers: &HeaderMap,
     model: &str,
     ticket: &str,
-    cookies: &[String],
+    account_cookies: &[(String, String)],
+    routing_cookies: &[String],
     round: &mut Round,
 ) -> Result<Shot, Failure> {
     let mut headers = headers.clone();
@@ -376,8 +479,10 @@ async fn shot(
     if !ticket.is_empty() {
         insert("x-codex-turn-state", ticket)?;
     }
-    if !cookies.is_empty() {
-        insert("cookie", &cookies.join("; "))?;
+    if let Some(cookie) = merge_cookie_header(account_cookies, routing_cookies) {
+        let mut value = HeaderValue::from_str(&cookie).map_err(|_| "探针请求头无效")?;
+        value.set_sensitive(true);
+        headers.insert("cookie", value);
     }
     let body = json!({"model":model,"instructions":"Reply with OK.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with OK."}]}],"stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"]});
     let body = serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?;
@@ -539,11 +644,40 @@ fn classified_error(value: &Value) -> Option<Failure> {
         ("invalid_request", "上游不支持探针请求中的参数", false)
     } else if matches!(
         code,
+        "token_revoked"
+            | "token_invalidated"
+            | "refresh_token_invalidated"
+            | "refresh_token_expired"
+            | "refresh_token_reused"
+            | "invalid_grant"
+    ) {
+        (
+            "authentication",
+            "访问令牌已失效或被撤销，请先在宿主刷新账号",
+            false,
+        )
+    } else if matches!(
+        code,
         "invalid_api_key" | "token_expired" | "invalid_token" | "account_deactivated"
     ) {
         (
             "authentication",
             "访问令牌无效或已过期，请先在宿主刷新账号",
+            false,
+        )
+    } else if code.is_empty()
+        && [
+            "token invalidated",
+            "invalidated oauth token",
+            "token revoked",
+            "session has ended",
+        ]
+        .iter()
+        .any(|s| message.contains(s))
+    {
+        (
+            "authentication",
+            "访问令牌已失效或被撤销，请先在宿主刷新账号",
             false,
         )
     } else if code == "insufficient_quota" || code == "usage_limit_reached" {
@@ -592,6 +726,12 @@ fn classified_error(value: &Value) -> Option<Failure> {
         "invalid_api_key" => Some("invalid_api_key"),
         "token_expired" => Some("token_expired"),
         "invalid_token" => Some("invalid_token"),
+        "token_revoked" => Some("token_revoked"),
+        "token_invalidated" => Some("token_invalidated"),
+        "refresh_token_invalidated" => Some("refresh_token_invalidated"),
+        "refresh_token_expired" => Some("refresh_token_expired"),
+        "refresh_token_reused" => Some("refresh_token_reused"),
+        "invalid_grant" => Some("invalid_grant"),
         "account_deactivated" => Some("account_deactivated"),
         "insufficient_quota" => Some("insufficient_quota"),
         "usage_limit_reached" => Some("usage_limit_reached"),
@@ -873,5 +1013,104 @@ mod tests {
             .retryable
         );
         assert!(parse_completion(b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"test\"}}\r\n\r\n").is_ok());
+    }
+    #[test]
+    fn connection_headers_mark_secrets_sensitive_and_attach_installation_id() {
+        let mut headers = HeaderMap::new();
+        apply_connection_headers(&mut headers, "tok-secret", "acct-up", Some("inst-123")).unwrap();
+        assert_eq!(headers["authorization"], "Bearer tok-secret");
+        assert!(headers["authorization"].is_sensitive());
+        assert_eq!(headers["chatgpt-account-id"], "acct-up");
+        assert_eq!(headers["x-codex-installation-id"], "inst-123");
+        assert!(headers["x-codex-installation-id"].is_sensitive());
+
+        let mut without_inst = HeaderMap::new();
+        apply_connection_headers(&mut without_inst, "tok-secret", "acct-up", None).unwrap();
+        assert!(!without_inst.contains_key("x-codex-installation-id"));
+    }
+    #[test]
+    fn merge_cookie_header_combines_without_duplicates_and_respects_cap() {
+        assert_eq!(merge_cookie_header(&[], &[]), None);
+        let account = vec![
+            ("__cf_bm".to_string(), "cf-1".to_string()),
+            ("oai-did".to_string(), "did-1".to_string()),
+        ];
+        assert_eq!(
+            merge_cookie_header(&account, &[]).as_deref(),
+            Some("__cf_bm=cf-1; oai-did=did-1")
+        );
+        assert_eq!(
+            merge_cookie_header(&account, &["__oailb=lb-1".to_string()]).as_deref(),
+            Some("__cf_bm=cf-1; oai-did=did-1; __oailb=lb-1")
+        );
+        assert_eq!(
+            merge_cookie_header(&account, &["__cf_bm=cf-2".to_string()]).as_deref(),
+            Some("__cf_bm=cf-2; oai-did=did-1")
+        );
+        let huge = vec![("__cf_bm".to_string(), "x".repeat(MAX_COOKIE_HEADER_BYTES))];
+        assert_eq!(
+            merge_cookie_header(&huge, &["__oailb=lb-1".to_string()]).as_deref(),
+            Some("__oailb=lb-1")
+        );
+    }
+    #[test]
+    fn revocation_401_and_sse_errors_preserve_allowlisted_code_without_leaking_text() {
+        for code in [
+            "token_revoked",
+            "token_invalidated",
+            "refresh_token_invalidated",
+            "refresh_token_expired",
+            "refresh_token_reused",
+            "invalid_grant",
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "error": { "code": code, "message": "fixture-secret-value" }
+            }))
+            .unwrap();
+            let err = http_failure(401, &body, None);
+            assert_eq!(err.kind, "authentication");
+            assert_eq!(err.http_status, Some(401));
+            assert_eq!(err.code, Some(code));
+            assert!(!err.retryable);
+            assert!(err.message.contains("HTTP 401"));
+            assert!(
+                !serde_json::to_string(&err)
+                    .unwrap()
+                    .contains("fixture-secret-value")
+            );
+
+            let sse = format!(
+                "data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\",\"message\":\"fixture-secret-value\"}}}}}}\n\n"
+            );
+            let sse_err = parse_completion(sse.as_bytes()).unwrap_err();
+            assert_eq!(sse_err.kind, "authentication");
+            assert_eq!(sse_err.code, Some(code));
+            assert!(!sse_err.retryable);
+        }
+        for body in [
+            br#"{"error":{"message":"Encountered invalidated oauth token for user fixture-secret"}}"#.as_slice(),
+            br#"{"detail":"Your session has ended. Please log in again. fixture-secret"}"#.as_slice(),
+        ] {
+            let err = http_failure(401, body, None);
+            assert_eq!(err.kind, "authentication");
+            assert_eq!(err.http_status, Some(401));
+            assert_eq!(err.code, None);
+            assert!(!err.retryable);
+            assert!(!serde_json::to_string(&err).unwrap().contains("fixture-secret"));
+        }
+        let unknown = http_failure(
+            401,
+            br#"{"error":{"code":"unknown_fixture_secret","message":"fixture-secret"}}"#,
+            None,
+        );
+        assert_eq!(unknown.kind, "authentication");
+        assert_eq!(unknown.http_status, Some(401));
+        assert_eq!(unknown.code, None);
+        assert!(!unknown.retryable);
+        assert!(
+            !serde_json::to_string(&unknown)
+                .unwrap()
+                .contains("fixture-secret")
+        );
     }
 }
