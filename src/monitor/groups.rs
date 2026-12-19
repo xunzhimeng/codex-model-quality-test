@@ -101,11 +101,52 @@ impl State {
 }
 
 impl Registry {
+    // 清理已从宿主账号目录彻底删除的历史残留（保留仍在目录中的离组账号计数与在跑任务）
+    pub(super) fn prune_deleted(&mut self, directory: &BTreeMap<String, AccountInfo>) -> bool {
+        if directory.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for task in &mut self.tasks {
+            let state = &mut task.state;
+            let mut task_changed = false;
+            let before_ids = state.settings.account_ids.len();
+            state.settings.account_ids.retain(|id| {
+                directory.contains_key(id)
+                    || state
+                        .accounts
+                        .get(id)
+                        .is_some_and(|status| status.active.is_some())
+            });
+            if state.settings.account_ids.len() != before_ids {
+                task_changed = true;
+            }
+            let before_accounts = state.accounts.len();
+            state
+                .accounts
+                .retain(|id, status| directory.contains_key(id) || status.active.is_some());
+            if state.accounts.len() != before_accounts {
+                task_changed = true;
+            }
+            if task_changed {
+                state.control_revision = state.control_revision.saturating_add(1);
+                changed = true;
+            }
+        }
+        if changed {
+            self.control_revision = self.control_revision.saturating_add(1);
+        }
+        changed
+    }
+
     pub(super) fn sync_groups(
         &mut self,
         directory: Result<&BTreeMap<String, AccountInfo>, &String>,
         now: u64,
     ) {
+        if let Ok(accounts) = directory {
+            self.prune_deleted(accounts);
+        }
         for index in 0..self.tasks.len() {
             let state = &mut self.tasks[index].state;
             if !state.settings.scheduled || state.paused || state.settings.group_ids.is_empty() {
@@ -147,5 +188,107 @@ impl Registry {
                 self.control_revision = self.control_revision.saturating_add(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::{AccountState, ActiveRun, Task};
+
+    fn make_account(id: &str, group_id: &str) -> AccountInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "email": null,
+            "notes": null,
+            "enabled": true,
+            "provider": "openai",
+            "authenticationKind": "oauth",
+            "groups": [{ "id": group_id, "name": group_id, "enabled": true }],
+            "modelAccess": { "mode": "all", "models": [] },
+            "outboundProxyEndpoint": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sync_groups_prunes_deleted_accounts_and_recovers_capacity() {
+        let mut state = State::default();
+        state.settings.scheduled = true;
+        state.settings.group_ids = vec!["grp-team".into()];
+        state.group_error = Some("分组同步超出监控容量，本任务未执行，请缩小范围".into());
+
+        // 模拟 45 个已从宿主删除但仍带历史计数的旧账号残留
+        for i in 0..45 {
+            let id = format!("deleted-{i:02}");
+            state.accounts.insert(
+                id,
+                AccountState {
+                    total_runs: 12,
+                    daily_runs: 3,
+                    action: "disabled".into(),
+                    action_detail: "历史已删除账号审计残留".repeat(6),
+                    ..AccountState::default()
+                },
+            );
+        }
+        // 仍在目录中但已离组的账号必须保留历史计数
+        state.accounts.insert(
+            "left-group-live".into(),
+            AccountState {
+                total_runs: 7,
+                daily_runs: 2,
+                ..AccountState::default()
+            },
+        );
+        // 正在运行的已删账号暂不删除
+        state.accounts.insert(
+            "deleted-active".into(),
+            AccountState {
+                active: Some(ActiveRun {
+                    id: "run-1".into(),
+                    started_ms: 1,
+                    counted: true,
+                    confirmation: false,
+                    valid: true,
+                }),
+                ..AccountState::default()
+            },
+        );
+        state.settings.account_ids = vec!["deleted-00".into(), "deleted-active".into()];
+
+        let mut directory = BTreeMap::new();
+        directory.insert(
+            "left-group-live".into(),
+            make_account("left-group-live", "other-group"),
+        );
+        for i in 0..32 {
+            let id = format!("live-team-{i:02}");
+            directory.insert(id.clone(), make_account(&id, "grp-team"));
+        }
+
+        let mut registry = Registry {
+            tasks: vec![Task {
+                id: "team".into(),
+                name: "Team主力池".into(),
+                state,
+            }],
+            ..Registry::default()
+        };
+
+        // 空目录不得误删
+        assert!(!registry.prune_deleted(&BTreeMap::new()));
+        assert!(registry.tasks[0].state.accounts.contains_key("deleted-01"));
+
+        registry.sync_groups(Ok(&directory), 10_000);
+        let after = &registry.tasks[0].state;
+        assert_eq!(after.group_error, None);
+        assert!(!after.accounts.contains_key("deleted-00"));
+        assert!(!after.accounts.contains_key("deleted-44"));
+        assert!(after.accounts.contains_key("deleted-active"));
+        assert_eq!(after.accounts.get("left-group-live").unwrap().total_runs, 7);
+        assert_eq!(after.settings.account_ids.len(), 32);
+        assert!(registry.validate_capacity().is_ok());
     }
 }

@@ -442,7 +442,9 @@ impl Registry {
         changed
     }
     fn validate_capacity(&self) -> Result<(), String> {
-        let accounts: usize = self
+        // 按每账号 1024 字节总预算扣除自身已占空间，避免对已有活跃账号重复计费
+        const ACCOUNT_BUDGET: usize = 1024;
+        let extra_accounts: usize = self
             .tasks
             .iter()
             .map(|task| {
@@ -452,11 +454,16 @@ impl Registry {
                     .filter(|(id, status)| {
                         task.state.settings.account_ids.contains(id) || status.active.is_some()
                     })
-                    .count()
+                    .map(|(id, status)| {
+                        let used = serde_json::to_vec(status)
+                            .map(|bytes| bytes.len() + id.len() + 4)
+                            .unwrap_or(0);
+                        ACCOUNT_BUDGET.saturating_sub(used)
+                    })
+                    .sum::<usize>()
             })
             .sum();
-        // 为所有保留账号的计数、预约、结果和有界停用审计预留余量，不只预算当前空配置。
-        let reserve = accounts.saturating_mul(1024) + self.tasks.len() * 1024 + 1024;
+        let reserve = extra_accounts.saturating_add(self.tasks.len() * 512 + 1024);
         if store::state_metadata_bytes("monitor", self)?.saturating_add(reserve)
             > store::STATE_FRAME_BUDGET
         {
