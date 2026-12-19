@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.17.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      CPR_CLI_TAG: v3.33.0
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out plugin tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify tag matches plugin.json version
+        run: |
+          VERSION="$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "Tag $RELEASE_TAG does not match plugin.json version v$VERSION" >&2
+            exit 1
+          fi
+
+      - name: Set up Rust 1.99.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt, clippy
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '11.29.1'
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build and test frontend
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+          pnpm --dir frontend test
+
+      - name: Test and build plugin binary
+        run: |
+          cargo +1.99.1 test --locked
+          cargo +1.99.1 build --release --locked --target "$TARGET"
+
+      - name: Build cpr-plugin CLI from codex-proxy-rs v3.33.0
+        run: |
+          git clone --depth 1 --branch "$CPR_CLI_TAG" https://github.com/zyycn/codex-proxy-rs.git "$RUNNER_TEMP/cpr"
+          cargo +1.99.1 build --release --locked \
+            --manifest-path "$RUNNER_TEMP/cpr/backend/Cargo.toml" \
+            -p codex-proxy-plugin-cli --bin cpr-plugin
+          echo "$RUNNER_TEMP/cpr/backend/target/release" >> "$GITHUB_PATH"
+
+      - name: Package plugin archive and sha256
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          cpr-plugin package \
+            --manifest plugin.json \
+            --binary "target/$TARGET/release/model-quality-test" \
+            --target "$TARGET" \
+            --resource-map web=web \
+            --output-dir dist
+          EXPECTED="dist/xunzhimeng.model-quality-test-${VERSION}-${TARGET}.tar.gz"
+          if [ ! -f "$EXPECTED" ]; then
+            echo "Expected archive not found: $EXPECTED" >&2
+            ls -la dist
+            exit 1
+          fi
+          if [ ! -f "${EXPECTED}.sha256" ]; then
+            (cd dist && sha256sum "$(basename "$EXPECTED")" > "$(basename "$EXPECTED").sha256")
+          fi
+          echo "=== sha256 ==="
+          cat "${EXPECTED}.sha256"
+          (cd dist && sha256sum -c "$(basename "$EXPECTED").sha256")
+          echo "=== archive contents ==="
+          tar -tzf "$EXPECTED"
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARCHIVE="dist/xunzhimeng.model-quality-test-${VERSION}-${TARGET}.tar.gz"
+          CHECKSUM="${ARCHIVE}.sha256"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUM" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUM" \
+              --title "$RELEASE_TAG" \
+              --notes "Linux x86_64 GNU release package for $RELEASE_TAG."
+          fi
