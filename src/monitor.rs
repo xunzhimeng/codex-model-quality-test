@@ -517,12 +517,21 @@ impl Registry {
     }
 }
 #[derive(Clone)]
+struct DeferSnapshot {
+    confirm_due_ms: Option<u64>,
+    quota_wait: Option<quota::Wait>,
+    wake_pending: bool,
+    idle_deferred_since_ms: Option<u64>,
+    idle_backoff_level: u8,
+}
+#[derive(Clone)]
 pub struct RunContext {
     pub task_id: String,
     pub generation: String,
     dynamic: bool,
     pub awakened: bool,
     pub quota_recheck: bool,
+    defer_snapshot: Option<DeferSnapshot>,
 }
 #[derive(Default)]
 pub struct Monitor {
@@ -1058,6 +1067,37 @@ impl Monitor {
             return Ok(());
         }
         let active = status.active.take().unwrap();
+        if record
+            .metrics
+            .get("failure")
+            .and_then(|f| f.get("kind"))
+            .and_then(Value::as_str)
+            == Some("account_busy")
+            && let Some(snap) = &context.defer_snapshot
+        {
+            if active.counted {
+                status.total_runs = status.total_runs.saturating_sub(1);
+                if status.count_day == day(active.started_ms) {
+                    status.daily_runs = status.daily_runs.saturating_sub(1);
+                }
+            }
+            status.defer_for_active_traffic(
+                now,
+                snap.confirm_due_ms,
+                snap.quota_wait.clone(),
+                snap.wake_pending,
+                snap.idle_deferred_since_ms,
+                snap.idle_backoff_level,
+            );
+            record.metrics["monitor"] = json!({
+                "task_id": context.task_id,
+                "task_name": task_name,
+                "deferred": true,
+                "detail": "账号当前存在在途业务请求，已延后 1 分钟探测",
+            });
+            self.persist(host, &registry, version).await?;
+            return Ok(());
+        }
         status.last_record_id = record.id.clone();
         status.last_checked_ms = Some(now);
         status.last_status = record.status.clone();
@@ -1451,12 +1491,20 @@ impl Monitor {
             });
             status.next_due_ms = now + u64::from(state.settings.interval_minutes) * MINUTE;
             state.last_error = None;
+            let defer_snapshot = DeferSnapshot {
+                confirm_due_ms: prev_confirm_due,
+                quota_wait: prev_quota_wait.clone(),
+                wake_pending: prev_wake_pending,
+                idle_deferred_since_ms: prev_idle_deferred,
+                idle_backoff_level: prev_idle_level,
+            };
             let context = RunContext {
                 task_id: task.id.clone(),
                 generation: state.generation.clone(),
                 dynamic: !state.settings.group_ids.is_empty(),
                 awakened,
                 quota_recheck,
+                defer_snapshot: Some(defer_snapshot),
             };
             let job = (
                 id,

@@ -104,6 +104,16 @@ impl Body<'_> {
 }
 
 fn host_error(error: PluginFault) -> Failure {
+    if error.code == ErrorCode::Capacity
+        && error
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some("account_busy")
+    {
+        return Failure::new("account_busy", "账号当前有在途请求，已延后探测", false);
+    }
     match error.code {
         ErrorCode::PermissionDenied => Failure::new("permission_denied", "宿主拒绝账号出站", false),
         ErrorCode::Conflict => Failure::new("conflict", "账号凭据版本已变化，请刷新账号", false),
@@ -111,5 +121,26 @@ fn host_error(error: PluginFault) -> Failure {
         ErrorCode::Upstream => Failure::new("connection_error", "探针连接失败", true),
         ErrorCode::Capacity => Failure::new("capacity", "宿主网络请求繁忙", true),
         _ => Failure::new("host_error", "宿主账号出站失败", false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_error_maps_account_busy_non_retryable() {
+        let mut fault = PluginFault::new(ErrorCode::Capacity, "busy");
+        fault.details = Some(serde_json::json!({
+            "kind": "Capacity",
+            "reason": "account_busy",
+        }));
+        let failure = host_error(fault);
+        assert_eq!(failure.kind, "account_busy");
+        assert!(!failure.retryable);
+
+        let generic = host_error(PluginFault::new(ErrorCode::Capacity, "other"));
+        assert_eq!(generic.kind, "capacity");
+        assert!(generic.retryable);
     }
 }
