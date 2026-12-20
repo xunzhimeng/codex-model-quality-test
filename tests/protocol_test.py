@@ -1358,6 +1358,20 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.internal_probe()[0],400);self.assertEqual(self.new_task(client_key_id=None)[0],400)
         self.host.account_enabled=False;self.assertEqual(self.internal_probe()[0],400)
         self.assertEqual(self.host.export_count,0);self.assertEqual(self.host.account_http,[])
+    def test_allow_disabled_probe_runs_only_when_explicitly_requested(self):
+        self.host.account_enabled=False;self.host.ticket_second='ticket-first'
+        status,err=self.host.call('POST','run',{'id':'fixture-disabled-default','batch_id':'fixture-batch','account_id':'fixture-account','mode':'probe','model':'custom-model','effort':'default','client_key_id':None,'question_id':None})
+        self.assertEqual(status,400);self.assertIn('账号已停用',err['error']);self.assertEqual(self.host.export_count,0)
+        status,_=self.host.call('POST','run',{'id':'fixture-disabled-question','batch_id':'fixture-batch','account_id':'fixture-account','mode':'question','model':'fixture-model','effort':'default','client_key_id':None,'question_id':'candy','allow_disabled':True})
+        self.assertEqual(status,400);self.assertEqual(self.host.export_count,0)
+        self.host.model_policy={'mode':'denylist','models':['custom-model']}
+        status,_=self.host.call('POST','run',{'id':'fixture-disabled-denied','batch_id':'fixture-batch','account_id':'fixture-account','mode':'probe','model':'custom-model','effort':'default','client_key_id':None,'question_id':None,'allow_disabled':True})
+        self.assertEqual(status,400);self.assertEqual(self.host.export_count,0)
+        self.host.model_policy={'mode':'all','models':[]}
+        status,result=self.host.call('POST','run',{'id':'fixture-disabled-allowed','batch_id':'fixture-batch','account_id':'fixture-account','mode':'probe','model':'custom-model','effort':'default','client_key_id':None,'question_id':None,'allow_disabled':True})
+        self.assertEqual(status,200,result)
+        self.assertEqual(result['record']['status'],'healthy',result['record']['detail'])
+        self.assertEqual(self.host.export_count,1);self.assertEqual(self.host.account_http,[])
     def test_internal_host_rejection_and_quota_do_not_fall_back_or_leak(self):
         for fault in ('conflict','permission_denied'):
             self.host.account_http_fault=fault

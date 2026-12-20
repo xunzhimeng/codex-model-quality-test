@@ -131,8 +131,9 @@ pub async fn check(
     key: Option<&str>,
     model: &str,
     info: &accounts::AccountInfo,
+    allow_disabled: bool,
 ) -> Result<(), String> {
-    if !info.enabled {
+    if !info.enabled && !allow_disabled {
         return Err("账号已停用".into());
     }
     Scope::load(host, key, model).await?.check_account(info)

@@ -437,6 +437,7 @@ impl App {
                 request.client_key_id.as_deref(),
                 &request.model,
                 &identity,
+                allow_disabled,
             )
             .await?;
         }
