@@ -70,6 +70,8 @@ pub struct RunRequest {
     #[serde(default, deserialize_with = "key_scope::optional_key")]
     pub client_key_id: Option<String>,
     pub question_id: Option<String>,
+    #[serde(default)]
+    pub allow_disabled: bool,
 }
 impl RunRequest {
     pub fn validate(&self) -> Result<(), String> {
@@ -100,6 +102,9 @@ impl RunRequest {
         }
         if !matches!(self.mode.as_str(), "question" | "probe") {
             return Err("测试类型无效".into());
+        }
+        if self.allow_disabled && self.mode != "probe" {
+            return Err("仅门票探针支持停用账号显式测试".into());
         }
         if self.mode == "question"
             && (self.client_key_id.is_none()
@@ -409,7 +414,8 @@ impl App {
         if account.account_id != request.account_id {
             return Err("宿主返回的账号与所选账号不匹配，未执行测试".into());
         }
-        if !account.enabled {
+        let allow_disabled = request.allow_disabled && !scheduled && request.mode == "probe";
+        if !account.enabled && !allow_disabled {
             return Err("账号已停用".into());
         }
         let question = if request.mode == "question" {
@@ -421,7 +427,7 @@ impl App {
                 .ok_or("题目不存在，请刷新题库")?
                 .into()
         } else {
-            probe::eligibility(&account).map_err(str::to_owned)?;
+            probe::eligibility_with_options(&account, allow_disabled).map_err(str::to_owned)?;
             None
         };
         let identity = accounts::get(host, &account.account_id).await?;
@@ -492,7 +498,8 @@ impl App {
                     .proxy_endpoint
                     .as_ref()
                     .is_some_and(|s| !s.is_empty()),
-                use_host_transport(scheduled, request.client_key_id.as_deref()),
+                account.enabled && use_host_transport(scheduled, request.client_key_id.as_deref()),
+                allow_disabled,
             )
             .await;
             Ok((r.status, None, r.detail, r.metrics))
@@ -688,14 +695,21 @@ mod tests {
             effort: "default".into(),
             client_key_id: Some("key".into()),
             question_id: None,
+            allow_disabled: false,
         };
         assert!(r.validate().is_ok());
+        r.allow_disabled = true;
+        assert!(r.validate().is_ok());
+        r.allow_disabled = false;
         r.client_key_id = None;
         assert!(r.validate().is_ok());
         r.mode = "question".into();
         r.question_id = Some("candy".into());
         assert!(r.validate().is_err());
         r.client_key_id = Some("key".into());
+        r.allow_disabled = true;
+        assert!(r.validate().is_err());
+        r.allow_disabled = false;
         r.effort = "unsafe".into();
         assert!(r.validate().is_err());
     }

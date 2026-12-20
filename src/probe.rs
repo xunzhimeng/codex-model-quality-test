@@ -25,10 +25,17 @@ pub struct ProbeResult {
 }
 
 pub fn eligibility(account: &AuthRuntimeAccount) -> Result<(), &'static str> {
+    eligibility_with_options(account, false)
+}
+
+pub fn eligibility_with_options(
+    account: &AuthRuntimeAccount,
+    allow_disabled: bool,
+) -> Result<(), &'static str> {
     if account.provider_id != "openai" || account.authentication_kind != "oauth" {
         return Err("门票探针仅适用于OpenAI OAuth账号");
     }
-    if !account.enabled {
+    if !account.enabled && !allow_disabled {
         return Err("账号已停用");
     }
     if account
@@ -110,6 +117,7 @@ pub async fn run(
     timeout: Duration,
     proxy_required: bool,
     internal: bool,
+    allow_disabled: bool,
 ) -> ProbeResult {
     let start = Instant::now();
     let attempt_budget = timeout / MAX_ATTEMPTS;
@@ -120,7 +128,7 @@ pub async fn run(
     // 一次测试冻结身份，重试从新的首轮开始，绝不复用失败尝试的门票
     let prepared = tokio::time::timeout(
         attempt_budget,
-        prepare(host, account, proxy_required, internal),
+        prepare(host, account, proxy_required, internal, allow_disabled),
     )
     .await;
     let mut final_result = match prepared {
@@ -253,6 +261,7 @@ async fn prepare<'a>(
     account: &'a AuthRuntimeAccount,
     proxy_required: bool,
     internal: bool,
+    allow_disabled: bool,
 ) -> Result<
     (
         proxy_transport::Transport<'a>,
@@ -262,7 +271,7 @@ async fn prepare<'a>(
     ),
     Failure,
 > {
-    eligibility(account)?;
+    eligibility_with_options(account, allow_disabled)?;
     let profile = host
         .service::<PreviewClientProfile>(("openai".into(), None))
         .await

@@ -1431,6 +1431,7 @@ impl Monitor {
             effort: "default".into(),
             client_key_id: job.4,
             question_id: None,
+            allow_disabled: false,
         };
         let result = app.run(host, request, 180, Some(job.3.clone()), true).await;
         if let Err(error) = result {
