@@ -8,7 +8,7 @@ use gateway_plugin_sdk::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Deserialize)]
 pub struct AccountInfo {
@@ -132,6 +132,36 @@ pub async fn admin<T: DeserializeOwned>(
         return Err("宿主账号操作未成功".into());
     }
     Ok(envelope.data)
+}
+
+fn parse_active_leases(bytes: &[u8]) -> Option<bool> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if value.get("code")?.as_u64()? != 200 {
+        return None;
+    }
+    Some(value.get("data")?.get("total")?.as_u64()? > 0)
+}
+
+/// 查询账号当前是否存在在途业务请求（如流式 WS）；仅 200 且响应合法时返回 Some(bool)。
+pub async fn has_active_leases(host: &HostClient, id: &str) -> Option<bool> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    let uri = format!("/api/admin/accounts/concurrency?accountId={id}&page=1&pageSize=1");
+    let (200, bytes) =
+        tokio::time::timeout(Duration::from_secs(2), admin_response(host, uri, None))
+            .await
+            .ok()?
+            .ok()?
+    else {
+        return None;
+    };
+    parse_active_leases(&bytes)
 }
 
 // 账号并发明细先按本地 ID 查存在性，包括停用账号。路由不存在也返回 40401，不能只看状态码
@@ -280,5 +310,18 @@ mod tests {
         assert_eq!(label(&account, &info), "a@example.test");
         info.email = None;
         assert_eq!(label(&account, &info), "账号 id-unique");
+    }
+    #[test]
+    fn active_leases_parser_distinguishes_busy_idle_and_errors() {
+        assert_eq!(
+            parse_active_leases(br#"{"code":200,"data":{"total":2}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_active_leases(br#"{"code":200,"data":{"total":0}}"#),
+            Some(false)
+        );
+        assert_eq!(parse_active_leases(br#"{"code":40401,"data":null}"#), None);
+        assert_eq!(parse_active_leases(br#"not-json"#), None);
     }
 }

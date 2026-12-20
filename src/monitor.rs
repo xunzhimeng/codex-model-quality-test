@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 const MINUTE: u64 = 60_000;
 const IDLE_WAKE_DELAY_MIN_MS: u64 = MINUTE;
 const IDLE_WAKE_DELAY_MAX_MS: u64 = 10 * MINUTE;
+const ACTIVE_TRAFFIC_DEFER_MS: u64 = MINUTE;
 
 fn sample_idle_wake_delay_ms() -> u64 {
     let bytes = uuid::Uuid::new_v4().into_bytes();
@@ -317,6 +318,27 @@ impl AccountState {
         if let Some(active) = &mut self.active {
             active.valid = false;
         }
+    }
+    fn defer_for_active_traffic(
+        &mut self,
+        now: u64,
+        prev_confirm_due: Option<u64>,
+        prev_quota_wait: Option<quota::Wait>,
+        prev_wake_pending: bool,
+        prev_idle_deferred: Option<u64>,
+        prev_idle_level: u8,
+    ) {
+        let defer_until = now.saturating_add(ACTIVE_TRAFFIC_DEFER_MS);
+        self.active = None;
+        if let Some(confirm) = prev_confirm_due {
+            self.confirm_due_ms = Some(confirm.max(defer_until));
+        } else {
+            self.next_due_ms = defer_until;
+        }
+        self.quota_wait = prev_quota_wait;
+        self.wake_pending = prev_wake_pending;
+        self.idle_deferred_since_ms = prev_idle_deferred;
+        self.idle_backoff_level = prev_idle_level;
     }
     fn count(&mut self, now: u64) {
         if self.count_day != day(now) {
@@ -1411,6 +1433,11 @@ impl Monitor {
             let state = &mut task.state;
             let status = state.accounts.get_mut(&id).unwrap();
             let request_id = uuid::Uuid::new_v4().to_string();
+            let prev_confirm_due = status.confirm_due_ms;
+            let prev_quota_wait = status.quota_wait.clone();
+            let prev_wake_pending = status.wake_pending;
+            let prev_idle_deferred = status.idle_deferred_since_ms;
+            let prev_idle_level = status.idle_backoff_level;
             let confirmation = status.confirm_due_ms.take().is_some();
             let quota_recheck = status.quota_wait.take().is_some() && state.settings.quota_recheck;
             let awakened = status.wake_pending && !quota_recheck;
@@ -1437,10 +1464,44 @@ impl Monitor {
                 state.settings.model.clone(),
                 context,
                 state.settings.client_key_id.clone(),
+                (
+                    prev_confirm_due,
+                    prev_quota_wait,
+                    prev_wake_pending,
+                    prev_idle_deferred,
+                    prev_idle_level,
+                ),
             );
             self.persist(host, &registry, version).await?;
             break job;
         };
+        // 真正发出定时探针前，确认目标账号当前没有在途业务请求（如流式 WS），避免与活跃会话并发叠打。
+        if accounts::has_active_leases(host, &job.0).await == Some(true) {
+            let _guard = self.lock.lock().await;
+            let (mut registry, version) = self.load(host).await?;
+            if let Some(task) = registry.tasks.iter_mut().find(|t| t.id == job.3.task_id)
+                && let Some(status) = task.state.accounts.get_mut(&job.0)
+                && status.active.as_ref().is_some_and(|r| r.id == job.1)
+            {
+                let (
+                    prev_confirm_due,
+                    prev_quota_wait,
+                    prev_wake_pending,
+                    prev_idle_deferred,
+                    prev_idle_level,
+                ) = job.5;
+                status.defer_for_active_traffic(
+                    now_ms(),
+                    prev_confirm_due,
+                    prev_quota_wait,
+                    prev_wake_pending,
+                    prev_idle_deferred,
+                    prev_idle_level,
+                );
+                self.persist(host, &registry, version).await?;
+            }
+            return Ok(());
+        }
         let request = RunRequest {
             id: job.1.clone(),
             batch_id: uuid::Uuid::new_v4().to_string(),
@@ -1488,6 +1549,35 @@ mod tests {
                     .budget(gateway_plugin_sdk::Stage::Maintenance)
                     .as_millis()
         );
+    }
+    #[test]
+    fn defer_for_active_traffic_preserves_wake_and_confirmation_state() {
+        let mut status = AccountState {
+            active: Some(ActiveRun {
+                id: "run-1".into(),
+                started_ms: 1000,
+                confirmation: true,
+                counted: false,
+                valid: true,
+            }),
+            next_due_ms: 999_999,
+            ..Default::default()
+        };
+        status.defer_for_active_traffic(10_000, Some(12_000), None, true, Some(5_000), 2);
+        assert!(status.active.is_none());
+        assert_eq!(
+            status.confirm_due_ms,
+            Some(10_000 + ACTIVE_TRAFFIC_DEFER_MS)
+        );
+        assert!(status.wake_pending);
+        assert_eq!(status.idle_deferred_since_ms, Some(5_000));
+        assert_eq!(status.idle_backoff_level, 2);
+
+        let mut regular = AccountState::default();
+        regular.defer_for_active_traffic(20_000, None, None, true, None, 0);
+        assert_eq!(regular.next_due_ms, 20_000 + ACTIVE_TRAFFIC_DEFER_MS);
+        assert!(regular.confirm_due_ms.is_none());
+        assert!(regular.wake_pending);
     }
     #[test]
     fn quiet_hours_cross_midnight_and_beijing_day_boundary() {
