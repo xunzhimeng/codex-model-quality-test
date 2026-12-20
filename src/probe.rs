@@ -16,6 +16,58 @@ const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_COOKIE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ATTEMPTS: u32 = 3;
+const ROUND_GAP_MIN_MS: u64 = 1500;
+const ROUND_GAP_MAX_MS: u64 = 4000;
+const ROUND_GAP_RESERVE_MS: u64 = 2000;
+
+struct PromptTemplate {
+    instructions: &'static str,
+    first: &'static str,
+    second: &'static str,
+}
+
+const PROMPT_TEMPLATES: &[PromptTemplate] = &[
+    PromptTemplate {
+        instructions: "You are a concise coding assistant. Answer briefly.",
+        first: "Ping check: confirm you can respond in one short word.",
+        second: "Thanks. Acknowledge briefly again.",
+    },
+    PromptTemplate {
+        instructions: "Keep answers minimal and direct.",
+        first: "Quick connectivity check: say ready.",
+        second: "Got it, reply with confirmed.",
+    },
+    PromptTemplate {
+        instructions: "Respond concisely with plain text only.",
+        first: "Session check: reply with one word.",
+        second: "Follow-up check: reply once more with a word.",
+    },
+    PromptTemplate {
+        instructions: "Be brief and output only the requested answer.",
+        first: "What is 2 + 2? Reply with the number only.",
+        second: "Add 1 to that result. Reply with the number only.",
+    },
+    PromptTemplate {
+        instructions: "Give a single short plain-text reply.",
+        first: "Confirm this session is active with one word.",
+        second: "Confirm continuity with one short word.",
+    },
+    PromptTemplate {
+        instructions: "Answer in one short token without punctuation.",
+        first: "Health check: respond with ok.",
+        second: "Second check: respond with yes.",
+    },
+    PromptTemplate {
+        instructions: "Provide a minimal plain-text confirmation.",
+        first: "Let me know you are available in one word.",
+        second: "Repeat availability confirmation briefly.",
+    },
+    PromptTemplate {
+        instructions: "Output only a brief plain-text confirmation.",
+        first: "Test turn one: say hello.",
+        second: "Test turn two: say hi.",
+    },
+];
 
 #[derive(Serialize)]
 pub struct ProbeResult {
@@ -142,15 +194,18 @@ pub async fn run(
                     break;
                 }
                 let attempt_start = Instant::now();
+                let this_budget = attempt_budget.min(remaining);
+                let attempt_deadline = attempt_start + this_budget;
                 let mut attempt = Attempt::new(&client);
                 let outcome = tokio::time::timeout(
-                    attempt_budget.min(remaining),
+                    this_budget,
                     execute(
                         &mut attempt,
                         &headers,
                         &account_cookies,
                         model,
                         number,
+                        attempt_deadline,
                         &mut rounds,
                     ),
                 )
@@ -323,14 +378,37 @@ fn apply_connection_headers(
     Ok(())
 }
 
+fn pick_prompt_template() -> &'static PromptTemplate {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let idx = usize::from(u16::from_le_bytes([bytes[0], bytes[1]])) % PROMPT_TEMPLATES.len();
+    &PROMPT_TEMPLATES[idx]
+}
+
+fn sample_round_gap_ms() -> u64 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    ROUND_GAP_MIN_MS + u64::from(raw) % (ROUND_GAP_MAX_MS - ROUND_GAP_MIN_MS + 1)
+}
+
+fn bounded_round_gap(desired_ms: u64, remaining: Duration) -> Option<Duration> {
+    let reserve = Duration::from_millis(ROUND_GAP_RESERVE_MS);
+    let usable = remaining.checked_sub(reserve)?;
+    let wait = usable.min(Duration::from_millis(desired_ms));
+    (!wait.is_zero()).then_some(wait)
+}
+
 async fn execute(
     client: &mut Attempt<'_>,
     headers: &HeaderMap,
     account_cookies: &[(String, String)],
     model: &str,
     attempt: u32,
+    attempt_deadline: Instant,
     rounds: &mut Vec<Round>,
 ) -> Result<ProbeResult, Failure> {
+    // 同一尝试内两轮复用 session-id，模拟真实多轮会话；仅新尝试重新生成。
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let prompt = pick_prompt_template();
     rounds.push(Round {
         attempt,
         phase: "首轮获取门票".into(),
@@ -340,6 +418,9 @@ async fn execute(
         client,
         headers,
         model,
+        &session_id,
+        prompt.instructions,
+        prompt.first,
         "",
         account_cookies,
         &[],
@@ -353,6 +434,10 @@ async fn execute(
             true,
         ));
     }
+    let remaining_attempt = attempt_deadline.saturating_duration_since(Instant::now());
+    if let Some(wait) = bounded_round_gap(sample_round_gap_ms(), remaining_attempt) {
+        tokio::time::sleep(wait).await;
+    }
     rounds.push(Round {
         attempt,
         phase: "携带门票续接".into(),
@@ -362,6 +447,9 @@ async fn execute(
         client,
         headers,
         model,
+        &session_id,
+        prompt.instructions,
+        prompt.second,
         &first.ticket,
         account_cookies,
         &first.cookies,
@@ -439,10 +527,14 @@ fn merge_cookie_header(
     (!header.is_empty()).then_some(header)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn measured_shot(
     client: &mut Attempt<'_>,
     headers: &HeaderMap,
     model: &str,
+    session_id: &str,
+    instructions: &str,
+    user_text: &str,
     ticket: &str,
     account_cookies: &[(String, String)],
     routing_cookies: &[String],
@@ -454,6 +546,9 @@ async fn measured_shot(
         client,
         headers,
         model,
+        session_id,
+        instructions,
+        user_text,
         ticket,
         account_cookies,
         routing_cookies,
@@ -467,18 +562,43 @@ async fn measured_shot(
     result
 }
 
-fn build_probe_body(model: &str, installation_id: Option<&str>) -> Value {
-    let mut body = json!({"model":model,"instructions":"Reply with OK.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with OK."}]}],"stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"]});
+fn build_probe_body(
+    model: &str,
+    installation_id: Option<&str>,
+    originator: Option<&str>,
+    instructions: &str,
+    user_text: &str,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "instructions": instructions,
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": user_text}]}],
+        "stream": true,
+        "store": false,
+        "parallel_tool_calls": true,
+        "include": ["reasoning.encrypted_content"]
+    });
+    let mut metadata = serde_json::Map::new();
     if let Some(id) = installation_id.filter(|id| !id.is_empty()) {
-        body["client_metadata"] = json!({"x-codex-installation-id": id});
+        metadata.insert("x-codex-installation-id".into(), json!(id));
+    }
+    if let Some(orig) = originator.filter(|orig| !orig.is_empty()) {
+        metadata.insert("originator".into(), json!(orig));
+    }
+    if !metadata.is_empty() {
+        body["client_metadata"] = Value::Object(metadata);
     }
     body
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn shot(
     client: &mut Attempt<'_>,
     headers: &HeaderMap,
     model: &str,
+    session_id: &str,
+    instructions: &str,
+    user_text: &str,
     ticket: &str,
     account_cookies: &[(String, String)],
     routing_cookies: &[String],
@@ -490,7 +610,7 @@ async fn shot(
         headers.insert(name, value);
         Ok(())
     };
-    insert("session-id", &uuid::Uuid::new_v4().to_string())?;
+    insert("session-id", session_id)?;
     insert("x-client-request-id", &uuid::Uuid::new_v4().to_string())?;
     insert("x-codex-routing-hint", &format!("model={model}"))?;
     if !ticket.is_empty() {
@@ -505,7 +625,17 @@ async fn shot(
         .get("x-codex-installation-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = build_probe_body(model, installation_id.as_deref());
+    let originator = headers
+        .get("originator")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = build_probe_body(
+        model,
+        installation_id.as_deref(),
+        originator.as_deref(),
+        instructions,
+        user_text,
+    );
     let body = serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?;
     let (status, headers, response) = client.send(headers, body).await?;
     round.http_status = Some(status);
@@ -1050,16 +1180,54 @@ mod tests {
         assert!(!without_inst.contains_key("x-codex-installation-id"));
     }
     #[test]
-    fn probe_body_includes_client_metadata_only_with_installation_id() {
-        let with_id = build_probe_body("gpt-6.1-terra", Some("inst-123"));
-        assert_eq!(
-            with_id["client_metadata"],
-            json!({"x-codex-installation-id": "inst-123"})
+    fn probe_body_includes_client_metadata_fields_when_present() {
+        let with_both = build_probe_body(
+            "gpt-6.1-terra",
+            Some("inst-123"),
+            Some("codex_cli_rs"),
+            "Keep answers minimal and direct.",
+            "Quick connectivity check: say ready.",
         );
-        let without_id = build_probe_body("gpt-6.1-terra", None);
-        assert!(without_id.get("client_metadata").is_none());
-        let empty_id = build_probe_body("gpt-6.1-terra", Some(""));
-        assert!(empty_id.get("client_metadata").is_none());
+        assert_eq!(
+            with_both["client_metadata"],
+            json!({"x-codex-installation-id": "inst-123", "originator": "codex_cli_rs"})
+        );
+        assert_eq!(
+            with_both["instructions"],
+            "Keep answers minimal and direct."
+        );
+        assert_eq!(
+            with_both["input"][0]["content"][0]["text"],
+            "Quick connectivity check: say ready."
+        );
+        let orig_only = build_probe_body("gpt-6.1-terra", None, Some("codex_cli_rs"), "I", "U");
+        assert_eq!(
+            orig_only["client_metadata"],
+            json!({"originator": "codex_cli_rs"})
+        );
+        let empty = build_probe_body("gpt-6.1-terra", Some(""), Some(""), "I", "U");
+        assert!(empty.get("client_metadata").is_none());
+    }
+    #[test]
+    fn round_gap_and_prompt_pool_are_bounded() {
+        for _ in 0..32 {
+            let gap = sample_round_gap_ms();
+            assert!((ROUND_GAP_MIN_MS..=ROUND_GAP_MAX_MS).contains(&gap));
+            let prompt = pick_prompt_template();
+            assert!(!prompt.instructions.is_empty());
+            assert!(!prompt.first.is_empty());
+            assert!(!prompt.second.is_empty());
+            assert_ne!(prompt.first, prompt.second);
+        }
+        assert_eq!(
+            bounded_round_gap(2500, Duration::from_secs(30)),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(
+            bounded_round_gap(3500, Duration::from_millis(4000)),
+            Some(Duration::from_millis(2000))
+        );
+        assert_eq!(bounded_round_gap(2500, Duration::from_millis(2000)), None);
     }
     #[test]
     fn merge_cookie_header_combines_without_duplicates_and_respects_cap() {

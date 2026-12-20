@@ -280,6 +280,12 @@ class Host:
                 assert headers['x-codex-turn-state']=='ticket-first' and headers['cookie']=='__oailb=route-fixture'
             else:assert 'cookie' not in headers
             self.account_http.append((document['model'],continued))
+            if self.on_stream:
+                self.on_stream()
+            if self.http_responses and set(self.http_responses[0].keys()) <= {'delay'}:
+                scripted=self.http_responses.pop(0)
+                if scripted.get('delay'):
+                    time.sleep(scripted['delay'])
             if self.account_http_fault:
                 self.write({'type':'error','id':msg['id'],'error':{'code':self.account_http_fault,'message':'fixture-sensitive-response','send_state':'not_sent'}})
                 return
@@ -1148,11 +1154,13 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.identity_snapshots),1)
         self.assertEqual(self.host.http[0]['user-agent'],first_profile['userAgent'])
         self.assertEqual(self.host.http[1]['user-agent'],first_profile['userAgent'])
-        self.assertNotEqual(self.host.http[0]['session-id'],self.host.http[1]['session-id'])
+        self.assertEqual(self.host.http[0]['session-id'],self.host.http[1]['session-id'])
         self.assertNotEqual(self.host.http[0]['x-client-request-id'],self.host.http[1]['x-client-request-id'])
         self.host.on_stream=None
         self.assertEqual(self.run_request('fixture-profile-next','probe')[0],200)
         self.assertEqual(len(self.host.identity_snapshots),2)
+        self.assertEqual(self.host.http[2]['session-id'],self.host.http[3]['session-id'])
+        self.assertNotEqual(self.host.http[0]['session-id'],self.host.http[2]['session-id'])
         self.assertEqual(self.host.http[2]['user-agent'],self.host.client_profile['userAgent'])
         self.assertEqual(self.host.http[3]['version'],'0.155.0')
         state=dump(self.host.states).decode()
@@ -1400,11 +1408,12 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.disable_count,0)
         s=self.task_state()['accounts']['fixture-account'];self.assertEqual(s['streak'],1)
         # 同一到期时间只消费一次，维护回调重入不重发。
-        self.host.call('plugin.reconcile',stage='maintenance');self.assertEqual(len(self.host.http),2)
+        self.host.call('plugin.reconcile',stage='maintenance');self.assertEqual(len(self.host.account_http),2)
         self.due(confirmation=True);self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.host.disable_count,1);self.assertFalse(self.host.account_enabled)
         self.assertEqual(self.task_state()['accounts']['fixture-account']['action'],'disabled')
-        self.due();self.host.call('plugin.reconcile',stage='maintenance');self.assertEqual(len(self.host.http),4)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance');self.assertEqual(len(self.host.account_http),4)
+        self.assertEqual(len(self.host.http),0)
         self.assertEqual(self.host.disable_count,1)
     def test_manual_probes_ignore_monitor_rules_and_never_disable(self):
         self.configure_monitor(daily_max=1)
@@ -2045,15 +2054,23 @@ class Integration(unittest.TestCase):
         now=int(time.time()*1000)
         self.host.completed('other','other-account')
         self.host.completed('old',completed_at_ms=idle['idle_deferred_since_ms']-1)
-        self.assertEqual(self.host.export_count,0)
+        self.assertEqual(self.host.account_http,[])
         self.assertEqual(self.task_state()['accounts']['fixture-account']['idle_backoff_level'],1)
+        before=int(time.time()*1000)
         self.host.completed('fresh',completed_at_ms=now)
         state=self.task_state()['accounts']['fixture-account']
-        self.assertEqual(state['total_runs'],1);self.assertEqual(self.host.proxy.connects,2)
+        self.assertEqual(state['total_runs'],0);self.assertEqual(self.host.account_http,[])
+        self.assertTrue(state.get('wake_pending'))
+        self.assertGreaterEqual(state['next_due_ms'],before+60*1000-2000)
+        self.assertLessEqual(state['next_due_ms'],before+10*60*1000+5000)
         self.assertIsNone(state.get('idle_deferred_since_ms'));self.assertEqual(state.get('idle_backoff_level',0),0)
+        scheduled_due=state['next_due_ms']
         self.host.completed('fresh',completed_at_ms=now)
+        self.assertEqual(self.task_state()['accounts']['fixture-account']['next_due_ms'],scheduled_due)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(len(self.host.account_http),2)
         self.host.completed('not-idle')
-        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(self.host.proxy.connects,2)
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1);self.assertEqual(len(self.host.account_http),2)
     def test_eightfold_idle_completion_after_restart_respects_group_and_original_account(self):
         self.defer_idle(account_ids=[],group_ids=['fixture-group'],auto_disable=False)
         for _ in range(2):
@@ -2062,13 +2079,20 @@ class Integration(unittest.TestCase):
         states=self.host.states
         self.host.close();self.host=Host();self.host.states=states
         self.host.ticket_second='ticket-first'
+        before=int(time.time()*1000)
         self.host.completed('wake-after-restart')
+        state=self.task_state()['accounts']['fixture-account']
+        self.assertTrue(state.get('wake_pending'))
+        self.assertGreaterEqual(state['next_due_ms'],before+60*1000-2000)
+        self.assertLessEqual(state['next_due_ms'],before+10*60*1000+5000)
+        self.assertEqual(self.host.account_http,[])
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.host.usage_queries,[])
         record=self.host.states['history']['value']['records'][-1]
         self.assertEqual(record['account_id'],'fixture-account')
         self.assertTrue(record['metrics']['idle_wakeup'])
         self.assertEqual(record['metrics']['source'],'scheduled')
-        self.assertEqual(self.host.proxy.connects,2)
+        self.assertEqual(len(self.host.account_http),2)
         self.assertEqual(self.monitor_snapshot()['daily_runs'],1)
     def test_completion_after_leaving_group_does_not_start_probe_or_disable(self):
         self.defer_idle(account_ids=[],group_ids=['fixture-group'],degradation_policy='immediate')
@@ -2080,7 +2104,9 @@ class Integration(unittest.TestCase):
         self.defer_idle(account_ids=[],group_ids=['fixture-group'],degradation_policy='immediate')
         self.host.on_stream=lambda:setattr(self.host,'account_groups',[])
         self.host.completed('left-during-wake')
-        self.assertEqual(self.host.proxy.connects,2);self.assertEqual(self.host.disable_count,0)
+        self.assertTrue(self.task_state()['accounts']['fixture-account'].get('wake_pending'))
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(len(self.host.account_http),2);self.assertEqual(self.host.disable_count,0)
         self.assertTrue(self.host.account_enabled)
         self.assertIn('分组',self.monitor_snapshot()['state']['last_error'])
     def test_completion_serializes_multiple_idle_tasks_and_preserves_pending_wake(self):
@@ -2091,9 +2117,14 @@ class Integration(unittest.TestCase):
         self.host.call('plugin.reconcile',stage='maintenance')
         self.host.ticket_second='ticket-first'
         self.host.completed('two-tasks')
-        self.assertEqual(self.host.proxy.connects,2)
+        self.assertEqual(self.host.account_http,[])
+        for task in self.host.states['monitor']['value']['tasks']:
+            self.assertTrue(task['state']['accounts']['fixture-account'].get('wake_pending'))
+            task['state']['accounts']['fixture-account']['next_due_ms']=0
         self.host.call('plugin.reconcile',stage='maintenance')
-        self.assertEqual(self.host.proxy.connects,4)
+        self.assertEqual(len(self.host.account_http),2)
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(len(self.host.account_http),4)
         self.assertEqual([t['daily_runs'] for t in self.host.call('GET','monitor')[1]['tasks']],[1,1])
     def test_completion_respects_pause_and_daily_limit(self):
         state=self.defer_idle(daily_max=1)
@@ -2107,6 +2138,7 @@ class Integration(unittest.TestCase):
     def test_completion_does_not_run_due_confirmation_in_place_of_maintenance(self):
         self.defer_idle()
         self.host.completed('wake')
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
         self.assertIsNotNone(self.task_state()['accounts']['fixture-account']['confirm_due_ms'])
         self.due(confirmation=True)
         self.host.completed('another')
@@ -2126,7 +2158,7 @@ class Integration(unittest.TestCase):
         self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(len(self.host.usage_queries),1)
         self.assertEqual(self.monitor_snapshot()['total_runs'],1)
-        self.assertEqual(self.host.proxy.connects,2)
+        self.assertEqual(len(self.host.account_http),2)
         snap=self.monitor_snapshot()
         self.assertEqual(snap['availability']['fixture-account']['status'],'空闲延长（2倍）')
         status=self.task_state()['accounts']['fixture-account']
@@ -2137,13 +2169,19 @@ class Integration(unittest.TestCase):
         self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.monitor_snapshot()['total_runs'],1)
         self.assertEqual(self.task_state()['accounts']['fixture-account']['idle_backoff_level'],1)
-        # 延长等待期内出现新请求记录：恢复并立即执行探针，翻倍级数归零。
+        # 延长等待期内出现新请求记录：清除空闲翻倍并排期 1–10 分钟后随机唤醒。
         self.host.usage_records.append(usage_record(int(time.time()*1000)))
+        before=int(time.time()*1000)
         self.host.call('plugin.reconcile',stage='maintenance')
-        self.assertEqual(self.monitor_snapshot()['total_runs'],2)
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
         status=self.task_state()['accounts']['fixture-account']
+        self.assertTrue(status.get('wake_pending'))
+        self.assertGreaterEqual(status['next_due_ms'],before+60*1000-2000)
+        self.assertLessEqual(status['next_due_ms'],before+10*60*1000+5000)
         self.assertIsNone(status.get('idle_deferred_since_ms'))
         self.assertEqual(status.get('idle_backoff_level',0),0)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],2)
         # 确认复测不受空闲延长影响（即使此时无新请求也立即复测）。
         self.host.usage_records.clear()
         self.assertIsNotNone(self.task_state()['accounts']['fixture-account']['confirm_due_ms'])
@@ -2170,12 +2208,18 @@ class Integration(unittest.TestCase):
         status=self.task_state()['accounts']['fixture-account']
         self.assertIsNone(status.get('idle_deferred_since_ms'))
         self.assertEqual(status.get('idle_backoff_level',0),0)
-        # 翻倍到4倍等待期间出现新请求，同样立即恢复原间隔并执行探针。
+        # 翻倍到4倍等待期间出现新请求，同样排期 1–10 分钟后执行探针。
         self.due();self.host.call('plugin.reconcile',stage='maintenance')
         self.due();self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.task_state()['accounts']['fixture-account']['idle_backoff_level'],2)
         self.host.usage_records.append(usage_record(int(time.time()*1000)))
+        before=int(time.time()*1000)
         self.host.call('plugin.reconcile',stage='maintenance')
+        status=self.task_state()['accounts']['fixture-account']
+        self.assertTrue(status.get('wake_pending'))
+        self.assertGreaterEqual(status['next_due_ms'],before+60*1000-2000)
+        self.assertLessEqual(status['next_due_ms'],before+10*60*1000+5000)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.monitor_snapshot()['total_runs'],5)
         self.assertEqual(self.task_state()['accounts']['fixture-account'].get('idle_backoff_level',0),0)
     def test_idle_backoff_falls_back_when_usage_query_fails(self):

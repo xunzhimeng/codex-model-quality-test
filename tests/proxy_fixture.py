@@ -73,7 +73,17 @@ class ProxyFixture:
                         assert 'session_id' not in headers and 'openai-beta' not in headers
                         uuid.UUID(headers['session-id']);uuid.UUID(headers['x-client-request-id'])
                         assert headers['x-codex-routing-hint']=='model='+body['model']
-                        assert body=={'model':body['model'],'instructions':'Reply with OK.','input':[{'type':'message','role':'user','content':[{'type':'input_text','text':'Reply with OK.'}]}],'stream':True,'store':False,'parallel_tool_calls':True,'include':['reasoning.encrypted_content']}
+                        assert set(body.keys())=={'model','instructions','input','stream','store','parallel_tool_calls','include','client_metadata'}
+                        assert body['stream'] is True and body['store'] is False and body['parallel_tool_calls'] is True
+                        assert body['include']==['reasoning.encrypted_content']
+                        assert isinstance(body['instructions'],str) and body['instructions'].strip() and body['instructions']!='Reply with OK.'
+                        assert len(body['input'])==1 and body['input'][0]['type']=='message' and body['input'][0]['role']=='user'
+                        msg_text=body['input'][0]['content'][0]['text']
+                        assert isinstance(msg_text,str) and msg_text.strip() and msg_text!='Reply with OK.'
+                        expected_meta={'originator':profile['originator']}
+                        if 'x-codex-installation-id' in headers:
+                            expected_meta['x-codex-installation-id']=headers['x-codex-installation-id']
+                        assert body['client_metadata']==expected_meta
                         fixture.requests.append(headers)
                         scripted=owner.http_responses.pop(0) if owner.http_responses else {}
                         status=scripted.get('status',owner.http_status)

@@ -20,6 +20,14 @@ use std::{
 use tokio::sync::Mutex;
 
 const MINUTE: u64 = 60_000;
+const IDLE_WAKE_DELAY_MIN_MS: u64 = MINUTE;
+const IDLE_WAKE_DELAY_MAX_MS: u64 = 10 * MINUTE;
+
+fn sample_idle_wake_delay_ms() -> u64 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    IDLE_WAKE_DELAY_MIN_MS + u64::from(raw) % (IDLE_WAKE_DELAY_MAX_MS - IDLE_WAKE_DELAY_MIN_MS + 1)
+}
 const DAY: u64 = 1440 * MINUTE;
 const OFFSET: u64 = 480 * MINUTE;
 const MAX_IDLE_BACKOFF_STEPS: u8 = 3;
@@ -297,6 +305,12 @@ impl AccountState {
         self.wake_pending = true;
         self.next_due_ms = now;
     }
+    fn request_idle_wake(&mut self, now: u64, delay_ms: u64) {
+        self.reset_idle_backoff();
+        // 新请求后随机延迟 1–10 分钟再探针，避免紧贴活跃业务请求撞车。
+        self.wake_pending = true;
+        self.next_due_ms = now.saturating_add(delay_ms);
+    }
     fn reset_confirmation(&mut self) {
         self.streak = 0;
         self.confirm_due_ms = None;
@@ -428,18 +442,23 @@ impl Registry {
                 && status.active.is_none()
                 && status.confirm_due_ms.is_none()
                 && !status.wake_pending
-                && ((state.settings.quota_recheck
-                    && status.quota_wait.as_ref().is_some_and(|w| {
-                        succeeded && completed > w.since_ms && now >= w.not_before_ms
-                    }))
-                    || (state.settings.idle_backoff
-                        && status
-                            .idle_deferred_since_ms
-                            .is_some_and(|since| completed >= since)))
                 && state.settings.release(now, status) == now
             {
-                status.request_wake(now);
-                changed = true;
+                let quota_wake = state.settings.quota_recheck
+                    && status.quota_wait.as_ref().is_some_and(|w| {
+                        succeeded && completed > w.since_ms && now >= w.not_before_ms
+                    });
+                let idle_wake = state.settings.idle_backoff
+                    && status
+                        .idle_deferred_since_ms
+                        .is_some_and(|since| completed >= since);
+                if quota_wake {
+                    status.request_wake(now);
+                    changed = true;
+                } else if idle_wake {
+                    status.request_idle_wake(now, sample_idle_wake_delay_ms());
+                    changed = true;
+                }
             }
         }
         changed
@@ -1211,7 +1230,7 @@ impl Monitor {
                                 .flatten()
                                 == Some(true)
                         {
-                            status.request_wake(now);
+                            status.request_idle_wake(now, sample_idle_wake_delay_ms());
                         }
                     }
                 }
@@ -1649,5 +1668,16 @@ mod tests {
         status.reset_idle_backoff();
         assert_eq!(status.idle_level(), 0);
         assert_eq!(status.idle_deferred_since_ms, None);
+        for _ in 0..32 {
+            let delay = sample_idle_wake_delay_ms();
+            assert!((IDLE_WAKE_DELAY_MIN_MS..=IDLE_WAKE_DELAY_MAX_MS).contains(&delay));
+        }
+        status.idle_deferred_since_ms = Some(now);
+        status.idle_backoff_level = 2;
+        status.request_idle_wake(now, 3 * MINUTE);
+        assert!(status.wake_pending);
+        assert_eq!(status.idle_backoff_level, 0);
+        assert_eq!(status.idle_deferred_since_ms, None);
+        assert_eq!(status.next_due_ms, now + 3 * MINUTE);
     }
 }
