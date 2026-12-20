@@ -492,7 +492,7 @@ impl App {
                     .proxy_endpoint
                     .as_ref()
                     .is_some_and(|s| !s.is_empty()),
-                request.client_key_id.is_none(),
+                use_host_transport(scheduled, request.client_key_id.as_deref()),
             )
             .await;
             Ok((r.status, None, r.detail, r.metrics))
@@ -544,6 +544,12 @@ impl App {
         store::put(host, "history", &history, version).await?;
         json_response(200, &json!({"record":record,"replayed":false}))
     }
+}
+
+fn use_host_transport(scheduled: bool, client_key_id: Option<&str>) -> bool {
+    // 定时监控统一走宿主账号出站，复用宿主代理校验并激活 401 写回；
+    // 手动带 Key 探针保留本地代理调试路径。
+    scheduled || client_key_id.is_none()
 }
 
 type Outcome = (String, Option<String>, String, Value);
@@ -692,5 +698,12 @@ mod tests {
         r.client_key_id = Some("key".into());
         r.effort = "unsafe".into();
         assert!(r.validate().is_err());
+    }
+    #[test]
+    fn transport_routes_scheduled_probes_through_host_and_keeps_manual_key_local() {
+        assert!(!use_host_transport(false, Some("key")));
+        assert!(use_host_transport(false, None));
+        assert!(use_host_transport(true, Some("key")));
+        assert!(use_host_transport(true, None));
     }
 }

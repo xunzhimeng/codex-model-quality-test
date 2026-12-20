@@ -128,6 +128,8 @@ pub struct Settings {
     pub confirmation_delay_seconds: u32,
     #[serde(default)]
     pub idle_backoff: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quota_recheck: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -145,6 +147,7 @@ impl Default for Settings {
             degradation_policy: DegradationPolicy::default(),
             confirmation_delay_seconds: default_confirmation_delay(),
             idle_backoff: false,
+            quota_recheck: false,
         }
     }
 }
@@ -425,10 +428,10 @@ impl Registry {
                 && status.active.is_none()
                 && status.confirm_due_ms.is_none()
                 && !status.wake_pending
-                && (status
-                    .quota_wait
-                    .as_ref()
-                    .is_some_and(|w| succeeded && completed > w.since_ms && now >= w.not_before_ms)
+                && ((state.settings.quota_recheck
+                    && status.quota_wait.as_ref().is_some_and(|w| {
+                        succeeded && completed > w.since_ms && now >= w.not_before_ms
+                    }))
                     || (state.settings.idle_backoff
                         && status
                             .idle_deferred_since_ms
@@ -498,7 +501,7 @@ impl Monitor {
                     s.accounts.get(*id).is_some_and(|a| {
                         !a.paused
                             && !a.wake_pending
-                            && (a.quota_wait.is_some()
+                            && ((s.settings.quota_recheck && a.quota_wait.is_some())
                                 || (s.settings.idle_backoff && a.idle_deferred_since_ms.is_some()))
                     })
                 })
@@ -1176,7 +1179,8 @@ impl Monitor {
                         }
                         // 延长等待期间出现新请求记录时，恢复常规间隔并允许本轮立即执行。
                         if status.quota_wait.is_some() {
-                            if did_usage_phase
+                            if state.settings.quota_recheck
+                                && did_usage_phase
                                 && !status.paused
                                 && !state.paused
                                 && state.settings.scheduled
@@ -1265,7 +1269,9 @@ impl Monitor {
                 // 确认复测有时效，恢复额度的复测先于普通空闲唤醒和巡检
                 let priority = if status.confirm_due_ms.is_some() {
                     0
-                } else if status.quota_wait.is_some() {
+                } else if registry.tasks[*index].state.settings.quota_recheck
+                    && status.quota_wait.is_some()
+                {
                     1
                 } else if status.wake_pending {
                     2
@@ -1387,7 +1393,7 @@ impl Monitor {
             let status = state.accounts.get_mut(&id).unwrap();
             let request_id = uuid::Uuid::new_v4().to_string();
             let confirmation = status.confirm_due_ms.take().is_some();
-            let quota_recheck = status.quota_wait.take().is_some();
+            let quota_recheck = status.quota_wait.take().is_some() && state.settings.quota_recheck;
             let awakened = status.wake_pending && !quota_recheck;
             status.reset_idle_backoff();
             status.active = Some(ActiveRun {

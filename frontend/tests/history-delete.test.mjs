@@ -137,6 +137,8 @@ test('显式transport才展示网络路径，旧探针记录未提供时不猜�
   assert.match(proxy, /网络路径：账号代理/)
   const host = await renderToString(vue.createSSRApp({ render: () => vue.h(ProbeDetails, { metrics: { transport: 'host_account' } }) }))
   assert.match(host, /网络路径：宿主指定账号 · 不绑定客户端 Key/)
+  const hostWithKey = await renderToString(vue.createSSRApp({ render: () => vue.h(ProbeDetails, { metrics: { transport: 'host_account', client_key_id: 'key-1' } }) }))
+  assert.match(hostWithKey, /网络路径：宿主指定账号 · Key仅限定范围，不计入账单/)
   assert.doesNotMatch(host, /免费|账单|不计费/)
   assert.doesNotMatch(legacy, /网络路径：/)
 })

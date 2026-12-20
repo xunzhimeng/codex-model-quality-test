@@ -458,6 +458,14 @@ async fn measured_shot(
     result
 }
 
+fn build_probe_body(model: &str, installation_id: Option<&str>) -> Value {
+    let mut body = json!({"model":model,"instructions":"Reply with OK.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with OK."}]}],"stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"]});
+    if let Some(id) = installation_id.filter(|id| !id.is_empty()) {
+        body["client_metadata"] = json!({"x-codex-installation-id": id});
+    }
+    body
+}
+
 async fn shot(
     client: &mut Attempt<'_>,
     headers: &HeaderMap,
@@ -484,7 +492,11 @@ async fn shot(
         value.set_sensitive(true);
         headers.insert("cookie", value);
     }
-    let body = json!({"model":model,"instructions":"Reply with OK.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with OK."}]}],"stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"]});
+    let installation_id = headers
+        .get("x-codex-installation-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = build_probe_body(model, installation_id.as_deref());
     let body = serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?;
     let (status, headers, response) = client.send(headers, body).await?;
     round.http_status = Some(status);
@@ -1027,6 +1039,18 @@ mod tests {
         let mut without_inst = HeaderMap::new();
         apply_connection_headers(&mut without_inst, "tok-secret", "acct-up", None).unwrap();
         assert!(!without_inst.contains_key("x-codex-installation-id"));
+    }
+    #[test]
+    fn probe_body_includes_client_metadata_only_with_installation_id() {
+        let with_id = build_probe_body("gpt-6.1-terra", Some("inst-123"));
+        assert_eq!(
+            with_id["client_metadata"],
+            json!({"x-codex-installation-id": "inst-123"})
+        );
+        let without_id = build_probe_body("gpt-6.1-terra", None);
+        assert!(without_id.get("client_metadata").is_none());
+        let empty_id = build_probe_body("gpt-6.1-terra", Some(""));
+        assert!(empty_id.get("client_metadata").is_none());
     }
     #[test]
     fn merge_cookie_header_combines_without_duplicates_and_respects_cap() {
