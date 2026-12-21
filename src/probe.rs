@@ -19,6 +19,7 @@ const MAX_ATTEMPTS: u32 = 3;
 const ROUND_GAP_MIN_MS: u64 = 1500;
 const ROUND_GAP_MAX_MS: u64 = 4000;
 const ROUND_GAP_RESERVE_MS: u64 = 2000;
+const MAX_ASSISTANT_CONTEXT_BYTES: usize = 512;
 
 struct PromptTemplate {
     instructions: &'static str,
@@ -28,19 +29,9 @@ struct PromptTemplate {
 
 const PROMPT_TEMPLATES: &[PromptTemplate] = &[
     PromptTemplate {
-        instructions: "You are a concise coding assistant. Answer briefly.",
-        first: "Ping check: confirm you can respond in one short word.",
-        second: "Thanks. Acknowledge briefly again.",
-    },
-    PromptTemplate {
-        instructions: "Keep answers minimal and direct.",
-        first: "Quick connectivity check: say ready.",
-        second: "Got it, reply with confirmed.",
-    },
-    PromptTemplate {
-        instructions: "Respond concisely with plain text only.",
-        first: "Session check: reply with one word.",
-        second: "Follow-up check: reply once more with a word.",
+        instructions: "Answer concisely with plain text.",
+        first: "What is the HTTP status code for Not Found? Number only.",
+        second: "And for Too Many Requests? Number only.",
     },
     PromptTemplate {
         instructions: "Be brief and output only the requested answer.",
@@ -48,24 +39,34 @@ const PROMPT_TEMPLATES: &[PromptTemplate] = &[
         second: "Add 1 to that result. Reply with the number only.",
     },
     PromptTemplate {
+        instructions: "Keep answers minimal and direct.",
+        first: "In Git, what command shows the working tree status? One command.",
+        second: "Which command shows recent commits? One command.",
+    },
+    PromptTemplate {
         instructions: "Give a single short plain-text reply.",
-        first: "Confirm this session is active with one word.",
-        second: "Confirm continuity with one short word.",
+        first: "In Python, what keyword defines a function? One word.",
+        second: "What keyword returns a value from a function? One word.",
     },
     PromptTemplate {
-        instructions: "Answer in one short token without punctuation.",
-        first: "Health check: respond with ok.",
-        second: "Second check: respond with yes.",
+        instructions: "Respond concisely with plain text only.",
+        first: "How many bits are in one byte? Number only.",
+        second: "How many bytes are in 2 KiB? Number only.",
     },
     PromptTemplate {
-        instructions: "Provide a minimal plain-text confirmation.",
-        first: "Let me know you are available in one word.",
-        second: "Repeat availability confirmation briefly.",
+        instructions: "Answer briefly with no extra commentary.",
+        first: "In SQL, which clause filters grouped rows? One word.",
+        second: "Which clause sorts query results? One word.",
     },
     PromptTemplate {
-        instructions: "Output only a brief plain-text confirmation.",
-        first: "Test turn one: say hello.",
-        second: "Test turn two: say hi.",
+        instructions: "Output only the short answer.",
+        first: "What port does HTTPS use by default? Number only.",
+        second: "What port does HTTP use by default? Number only.",
+    },
+    PromptTemplate {
+        instructions: "You are a concise coding assistant. Answer briefly.",
+        first: "In Rust, what macro prints a line to stdout? Name only.",
+        second: "What macro formats a String without printing? Name only.",
     },
 ];
 
@@ -141,6 +142,7 @@ struct Shot {
     ticket: String,
     cookies: Vec<String>,
     model: Option<String>,
+    assistant_text: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -420,6 +422,7 @@ async fn execute(
         model,
         &session_id,
         prompt.instructions,
+        None,
         prompt.first,
         "",
         account_cookies,
@@ -443,12 +446,18 @@ async fn execute(
         phase: "携带门票续接".into(),
         ..Round::default()
     });
+    let first_reply = first
+        .assistant_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or("Done.");
     let second = measured_shot(
         client,
         headers,
         model,
         &session_id,
         prompt.instructions,
+        Some((prompt.first, first_reply)),
         prompt.second,
         &first.ticket,
         account_cookies,
@@ -534,6 +543,7 @@ async fn measured_shot(
     model: &str,
     session_id: &str,
     instructions: &str,
+    prior: Option<(&str, &str)>,
     user_text: &str,
     ticket: &str,
     account_cookies: &[(String, String)],
@@ -548,6 +558,7 @@ async fn measured_shot(
         model,
         session_id,
         instructions,
+        prior,
         user_text,
         ticket,
         account_cookies,
@@ -564,20 +575,34 @@ async fn measured_shot(
 
 fn build_probe_body(
     model: &str,
+    session_id: &str,
     installation_id: Option<&str>,
     originator: Option<&str>,
     instructions: &str,
+    prior: Option<(&str, &str)>,
     user_text: &str,
 ) -> Value {
+    let input = match prior {
+        Some((first_user, assistant_reply)) => json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": first_user}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": assistant_reply}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": user_text}]},
+        ]),
+        None => json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": user_text}]},
+        ]),
+    };
     let mut body = json!({
         "model": model,
         "instructions": instructions,
-        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": user_text}]}],
+        "input": input,
         "stream": true,
         "store": false,
-        "parallel_tool_calls": true,
         "include": ["reasoning.encrypted_content"]
     });
+    if !session_id.is_empty() {
+        body["prompt_cache_key"] = json!(session_id);
+    }
     let mut metadata = serde_json::Map::new();
     if let Some(id) = installation_id.filter(|id| !id.is_empty()) {
         metadata.insert("x-codex-installation-id".into(), json!(id));
@@ -598,6 +623,7 @@ async fn shot(
     model: &str,
     session_id: &str,
     instructions: &str,
+    prior: Option<(&str, &str)>,
     user_text: &str,
     ticket: &str,
     account_cookies: &[(String, String)],
@@ -631,15 +657,30 @@ async fn shot(
         .map(str::to_owned);
     let body = build_probe_body(
         model,
+        session_id,
         installation_id.as_deref(),
         originator.as_deref(),
         instructions,
+        prior,
         user_text,
     );
     let body = serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?;
     let (status, headers, response) = client.send(headers, body).await?;
     round.http_status = Some(status);
     read_shot(status, &headers, response, round).await
+}
+
+fn extract_allowed_set_cookie(value: &str) -> Option<String> {
+    let pair = value.split(';').next().unwrap_or("").trim();
+    let (key, val) = pair.split_once('=')?;
+    if !matches!(key, "__cflb" | "__oailb" | "__cf_bm" | "_cfuvid")
+        || val.is_empty()
+        || val.len() > 4096
+        || val.bytes().any(|b| b.is_ascii_control() || b == b';')
+    {
+        return None;
+    }
+    Some(pair.into())
 }
 
 async fn read_shot(
@@ -694,15 +735,10 @@ async fn read_shot(
             }
             out.ticket = value.trim().into();
         }
-        if name.eq_ignore_ascii_case("set-cookie") {
-            let pair = value.split(';').next().unwrap_or("").trim();
-            if let Some((key, val)) = pair.split_once('=')
-                && matches!(key, "__cflb" | "__oailb")
-                && val.len() <= 4096
-                && !val.bytes().any(|b| b.is_ascii_control())
-            {
-                out.cookies.push(pair.into());
-            }
+        if name.eq_ignore_ascii_case("set-cookie")
+            && let Some(cookie) = extract_allowed_set_cookie(value)
+        {
+            out.cookies.push(cookie);
         }
     }
     round.ticket_present = !out.ticket.is_empty();
@@ -716,7 +752,9 @@ async fn read_shot(
         body.extend(chunk);
         round.response_bytes = body.len();
     }
-    out.model = parse_completion(&body)?;
+    let (model, assistant_text) = parse_completion_with_text(&body)?;
+    out.model = model;
+    out.assistant_text = assistant_text;
     round.completed = true;
     round.reported_model = out.model.clone();
     Ok(out)
@@ -989,7 +1027,48 @@ fn retry_after_ms(value: &str, now: u64) -> Option<u64> {
     Some(date.saturating_sub(now))
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn extract_completed_assistant_text(value: &Value) -> Option<String> {
+    let mut text = String::new();
+    for item in value.pointer("/response/output")?.as_array()? {
+        if item.get("type").and_then(Value::as_str) != Some("message")
+            || item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("output_text")
+                && let Some(chunk) = part.get("text").and_then(Value::as_str)
+                && text.len() < MAX_ASSISTANT_CONTEXT_BYTES
+            {
+                let remaining = MAX_ASSISTANT_CONTEXT_BYTES - text.len();
+                text.push_str(truncate_utf8(chunk, remaining));
+            }
+        }
+    }
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(test)]
 fn parse_completion(body: &[u8]) -> Result<Option<String>, Failure> {
+    parse_completion_with_text(body).map(|(model, _)| model)
+}
+
+fn parse_completion_with_text(body: &[u8]) -> Result<(Option<String>, Option<String>), Failure> {
     let text = std::str::from_utf8(body)
         .map_err(|_| Failure::new("invalid_response", "探针流编码无效", false))?;
     let normalized = text.replace("\r\n", "\n");
@@ -998,6 +1077,8 @@ fn parse_completion(body: &[u8]) -> Result<Option<String>, Failure> {
     }
     let mut completed = false;
     let mut model = None;
+    let mut completed_text = None;
+    let mut delta_text = String::new();
     for event in normalized.split("\n\n") {
         let data = event
             .lines()
@@ -1035,11 +1116,25 @@ fn parse_completion(body: &[u8]) -> Result<Option<String>, Failure> {
             return Err(classified_error(&value)
                 .unwrap_or_else(|| Failure::new("stream_error", "上游响应流失败或未完成", true)));
         }
+        if event_type == Some("response.output_text.delta")
+            && let Some(chunk) = value.get("delta").and_then(Value::as_str)
+            && delta_text.len() < MAX_ASSISTANT_CONTEXT_BYTES
+        {
+            let remaining = MAX_ASSISTANT_CONTEXT_BYTES - delta_text.len();
+            delta_text.push_str(truncate_utf8(chunk, remaining));
+        }
+        if event_type == Some("response.output_text.done")
+            && delta_text.is_empty()
+            && let Some(full) = value.get("text").and_then(Value::as_str)
+        {
+            delta_text.push_str(truncate_utf8(full, MAX_ASSISTANT_CONTEXT_BYTES));
+        }
         if event_type == Some("response.completed") {
             if value.pointer("/response/status").and_then(Value::as_str) != Some("completed") {
                 return Err(Failure::new("stream_error", "上游响应未完整完成", true));
             }
             completed = true;
+            completed_text = extract_completed_assistant_text(&value);
             model = value
                 .pointer("/response/model")
                 .and_then(Value::as_str)
@@ -1052,7 +1147,11 @@ fn parse_completion(body: &[u8]) -> Result<Option<String>, Failure> {
     if !completed {
         return Err(Failure::new("read_error", "探针流缺少完成事件", true));
     }
-    Ok(model)
+    let assistant_text = completed_text.or_else(|| {
+        let trimmed = delta_text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    Ok((model, assistant_text))
 }
 
 #[cfg(test)]
@@ -1180,44 +1279,86 @@ mod tests {
         assert!(!without_inst.contains_key("x-codex-installation-id"));
     }
     #[test]
-    fn probe_body_includes_client_metadata_fields_when_present() {
+    fn probe_body_includes_client_metadata_cache_key_and_followup_context() {
         let with_both = build_probe_body(
             "gpt-6.1-terra",
+            "sess-123",
             Some("inst-123"),
             Some("codex_cli_rs"),
             "Keep answers minimal and direct.",
-            "Quick connectivity check: say ready.",
+            None,
+            "What is 2 + 2? Reply with the number only.",
         );
         assert_eq!(
             with_both["client_metadata"],
             json!({"x-codex-installation-id": "inst-123", "originator": "codex_cli_rs"})
         );
+        assert_eq!(with_both["prompt_cache_key"], "sess-123");
+        assert!(with_both.get("parallel_tool_calls").is_none());
         assert_eq!(
             with_both["instructions"],
             "Keep answers minimal and direct."
         );
+        assert_eq!(with_both["input"].as_array().unwrap().len(), 1);
         assert_eq!(
             with_both["input"][0]["content"][0]["text"],
-            "Quick connectivity check: say ready."
+            "What is 2 + 2? Reply with the number only."
         );
-        let orig_only = build_probe_body("gpt-6.1-terra", None, Some("codex_cli_rs"), "I", "U");
+        let followup = build_probe_body(
+            "gpt-6.1-terra",
+            "sess-123",
+            None,
+            Some("codex_cli_rs"),
+            "I",
+            Some(("What is 2 + 2?", "4")),
+            "Add 1 to that result.",
+        );
+        assert_eq!(followup["prompt_cache_key"], "sess-123");
+        assert!(followup.get("parallel_tool_calls").is_none());
         assert_eq!(
-            orig_only["client_metadata"],
+            followup["client_metadata"],
             json!({"originator": "codex_cli_rs"})
         );
-        let empty = build_probe_body("gpt-6.1-terra", Some(""), Some(""), "I", "U");
+        assert_eq!(
+            followup["input"],
+            json!([
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is 2 + 2?"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "4"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Add 1 to that result."}]},
+            ])
+        );
+        let empty = build_probe_body("gpt-6.1-terra", "", Some(""), Some(""), "I", None, "U");
         assert!(empty.get("client_metadata").is_none());
+        assert!(empty.get("prompt_cache_key").is_none());
     }
     #[test]
-    fn round_gap_and_prompt_pool_are_bounded() {
-        for _ in 0..32 {
-            let gap = sample_round_gap_ms();
-            assert!((ROUND_GAP_MIN_MS..=ROUND_GAP_MAX_MS).contains(&gap));
-            let prompt = pick_prompt_template();
+    fn round_gap_and_prompt_pool_are_natural_and_bounded() {
+        let banned = [
+            "ping check",
+            "health check",
+            "session check",
+            "connectivity check",
+            "test turn",
+            "reply with ok",
+            "second check",
+            "follow-up check",
+        ];
+        for prompt in PROMPT_TEMPLATES {
             assert!(!prompt.instructions.is_empty());
             assert!(!prompt.first.is_empty());
             assert!(!prompt.second.is_empty());
             assert_ne!(prompt.first, prompt.second);
+            let combined = format!("{} {} {}", prompt.instructions, prompt.first, prompt.second)
+                .to_ascii_lowercase();
+            for term in banned {
+                assert!(!combined.contains(term), "unexpected probe keyword: {term}");
+            }
+        }
+        for _ in 0..32 {
+            let gap = sample_round_gap_ms();
+            assert!((ROUND_GAP_MIN_MS..=ROUND_GAP_MAX_MS).contains(&gap));
+            let prompt = pick_prompt_template();
+            assert!(!prompt.first.is_empty());
         }
         assert_eq!(
             bounded_round_gap(2500, Duration::from_secs(30)),
@@ -1228,6 +1369,73 @@ mod tests {
             Some(Duration::from_millis(2000))
         );
         assert_eq!(bounded_round_gap(2500, Duration::from_millis(2000)), None);
+    }
+    #[test]
+    fn set_cookie_capture_keeps_routing_and_cf_cookies_and_merges_over_old_values() {
+        let mut captured = Vec::new();
+        for raw in [
+            "__cflb=cflb-new; Path=/; HttpOnly; Secure",
+            "__oailb=oailb-new; Path=/; Secure",
+            "__cf_bm=cfbm-new; Path=/; Domain=.chatgpt.com; Secure",
+            "_cfuvid=cfuvid-new; Path=/; Secure",
+            "other=ignored; Path=/; Secure",
+            "__cf_bm=; Max-Age=0",
+            "__cf_bm=bad\nval; Path=/",
+        ] {
+            if let Some(cookie) = extract_allowed_set_cookie(raw) {
+                captured.push(cookie);
+            }
+        }
+        assert_eq!(
+            captured,
+            vec![
+                "__cflb=cflb-new",
+                "__oailb=oailb-new",
+                "__cf_bm=cfbm-new",
+                "_cfuvid=cfuvid-new",
+            ]
+        );
+        let account = vec![
+            ("__cf_bm".to_string(), "cfbm-stale".to_string()),
+            ("oai-did".to_string(), "did-1".to_string()),
+        ];
+        assert_eq!(
+            merge_cookie_header(&account, &captured).as_deref(),
+            Some(
+                "__cf_bm=cfbm-new; oai-did=did-1; __cflb=cflb-new; __oailb=oailb-new; _cfuvid=cfuvid-new"
+            )
+        );
+    }
+    #[test]
+    fn parse_completion_extracts_assistant_text_from_completed_output_or_deltas() {
+        let from_output = br#"data: {"type":"response.output_text.delta","delta":"ignored"}
+
+data: {"type":"response.completed","response":{"status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"404"}]}]}}
+
+"#;
+        assert_eq!(
+            parse_completion_with_text(from_output).unwrap(),
+            (Some("m".into()), Some("404".into()))
+        );
+        let from_deltas = br#"data: {"type":"response.output_text.delta","delta":"4"}
+
+data: {"type":"response.output_text.delta","delta":"2"}
+
+data: {"type":"response.completed","response":{"status":"completed","model":"m"}}
+
+"#;
+        assert_eq!(
+            parse_completion_with_text(from_deltas).unwrap(),
+            (Some("m".into()), Some("42".into()))
+        );
+        let empty =
+            br#"data: {"type":"response.completed","response":{"status":"completed","model":"m"}}
+
+"#;
+        assert_eq!(
+            parse_completion_with_text(empty).unwrap(),
+            (Some("m".into()), None)
+        );
     }
     #[test]
     fn merge_cookie_header_combines_without_duplicates_and_respects_cap() {
