@@ -1,6 +1,7 @@
 """仅本机的认证 CONNECT 代理与 TLS 上游桩；不解析或连接真实 ChatGPT。"""
 import base64
 import datetime
+import io
 import json
 import pathlib
 import socketserver
@@ -62,7 +63,13 @@ class ProxyFixture:
                             line=reader.readline()
                             if line==b'\r\n':break
                             name,value=line.decode().split(':',1);headers[name.lower()]=value.strip()
-                        body=json.loads(reader.read(int(headers['content-length'])))
+                        raw_body=reader.read(int(headers['content-length']))
+                        assert headers.get('accept-encoding')=='zstd,gzip'
+                        assert headers.get('content-encoding')=='zstd'
+                        assert raw_body[:4]==b'\x28\xb5\x2f\xfd' and (raw_body[4]&0xE0)==0
+                        import zstandard
+                        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw_body)) as zr:
+                            body=json.loads(zr.read())
                         assert body['stream'] is True
                         assert headers['authorization']=='Bearer fixture-token-not-real'
                         assert headers['chatgpt-account-id']=='fixture-upstream'

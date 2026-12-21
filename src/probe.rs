@@ -14,6 +14,7 @@ use transport::Attempt;
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const MAX_BODY: usize = 1024 * 1024;
+const MAX_ERROR_BODY: usize = 8192;
 const MAX_COOKIE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ATTEMPTS: u32 = 3;
 const ROUND_GAP_MIN_MS: u64 = 1500;
@@ -353,7 +354,9 @@ async fn prepare<'a>(
     drop(upstream_id);
     drop(installation_id);
     headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert("content-encoding", HeaderValue::from_static("zstd"));
     headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+    headers.insert("accept-encoding", HeaderValue::from_static("zstd,gzip"));
     Ok((client, transport, headers, cookies))
 }
 
@@ -616,6 +619,104 @@ fn build_probe_body(
     body
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseEncoding {
+    Identity,
+    Zstd,
+    Gzip,
+    Unsupported,
+}
+
+fn response_encoding(headers: &HeaderMap) -> ResponseEncoding {
+    let mut found = None;
+    for value in headers.get_all("content-encoding") {
+        let Ok(raw) = value.to_str() else {
+            return ResponseEncoding::Unsupported;
+        };
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized == "identity" {
+            continue;
+        }
+        if found.is_some() {
+            return ResponseEncoding::Unsupported;
+        }
+        found = Some(normalized);
+    }
+    match found.as_deref() {
+        None => ResponseEncoding::Identity,
+        Some("zstd") => ResponseEncoding::Zstd,
+        Some("gzip" | "x-gzip") => ResponseEncoding::Gzip,
+        Some(_) => ResponseEncoding::Unsupported,
+    }
+}
+
+fn compress_zstd(body: &[u8]) -> Result<Vec<u8>, Failure> {
+    use std::io::Write;
+    // 对齐 CPR stream.rs:1066-1069：流式帧不写 content-size 字段，压缩级别 3
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)
+        .map_err(|_| Failure::from("探针正文压缩失败"))?;
+    encoder
+        .write_all(body)
+        .map_err(|_| Failure::from("探针正文压缩失败"))?;
+    encoder
+        .finish()
+        .map_err(|_| Failure::from("探针正文压缩失败"))
+}
+
+fn decode_bounded(
+    bytes: &[u8],
+    encoding: ResponseEncoding,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Failure> {
+    use std::io::Read;
+    let read_limited = |reader: &mut dyn Read| -> Result<Vec<u8>, Failure> {
+        let mut out = Vec::new();
+        let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut out)
+            .map_err(|_| Failure::new("invalid_response", "探针响应解压失败", false))?;
+        if out.len() > max_bytes {
+            return Err(Failure::new("invalid_response", "探针响应超过上限", false));
+        }
+        Ok(out)
+    };
+    match encoding {
+        ResponseEncoding::Identity => {
+            if bytes.len() > max_bytes {
+                return Err(Failure::new("invalid_response", "探针响应超过上限", false));
+            }
+            Ok(bytes.to_vec())
+        }
+        ResponseEncoding::Zstd => {
+            let mut decoder = zstd::stream::read::Decoder::new(bytes)
+                .map_err(|_| Failure::new("invalid_response", "探针响应解压失败", false))?;
+            decoder
+                .window_log_max(23)
+                .map_err(|_| Failure::new("invalid_response", "探针响应解压失败", false))?;
+            read_limited(&mut decoder)
+        }
+        ResponseEncoding::Gzip => {
+            let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+            read_limited(&mut decoder)
+        }
+        ResponseEncoding::Unsupported => Err(Failure::new(
+            "invalid_response",
+            "探针响应编码不支持",
+            false,
+        )),
+    }
+}
+
+fn decode_error_body(bytes: &[u8], encoding: ResponseEncoding) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    match encoding {
+        ResponseEncoding::Identity => bytes[..bytes.len().min(MAX_ERROR_BODY)].to_vec(),
+        other => decode_bounded(bytes, other, MAX_ERROR_BODY).unwrap_or_default(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn shot(
     client: &mut Attempt<'_>,
@@ -665,6 +766,7 @@ async fn shot(
         user_text,
     );
     let body = serde_json::to_vec(&body).map_err(|_| "探针正文编码失败")?;
+    let body = compress_zstd(&body)?;
     let (status, headers, response) = client.send(headers, body).await?;
     round.http_status = Some(status);
     read_shot(status, &headers, response, round).await
@@ -693,6 +795,7 @@ async fn read_shot(
         status,
         ..Shot::default()
     };
+    let encoding = response_encoding(headers);
     if status != 200 {
         let retry_after = headers.get("retry-after").map(|v| {
             // 有等待声明但无法解析时不猜测短等待，保守停止本轮重试。
@@ -704,17 +807,19 @@ async fn read_shot(
         round.failure = Some(http_failure(status, &[], retry_after));
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            let mut failure = http_failure(status, &body, retry_after);
+            let decoded = decode_error_body(&body, encoding);
+            let mut failure = http_failure(status, &decoded, retry_after);
             failure.retryable &= error.retryable;
             failure
         })? {
-            if body.len() + chunk.len() > 8192 {
+            if body.len() + chunk.len() > MAX_ERROR_BODY {
                 break;
             }
             body.extend(chunk);
             round.response_bytes = body.len();
         }
-        return Err(http_failure(status, &body, retry_after));
+        let decoded = decode_error_body(&body, encoding);
+        return Err(http_failure(status, &decoded, retry_after));
     }
     for (name, value) in headers {
         let name = name.as_str();
@@ -752,7 +857,8 @@ async fn read_shot(
         body.extend(chunk);
         round.response_bytes = body.len();
     }
-    let (model, assistant_text) = parse_completion_with_text(&body)?;
+    let decoded = decode_bounded(&body, encoding, MAX_BODY)?;
+    let (model, assistant_text) = parse_completion_with_text(&decoded)?;
     out.model = model;
     out.assistant_text = assistant_text;
     round.completed = true;
@@ -1461,6 +1567,88 @@ data: {"type":"response.completed","response":{"status":"completed","model":"m"}
             merge_cookie_header(&huge, &["__oailb=lb-1".to_string()]).as_deref(),
             Some("__oailb=lb-1")
         );
+    }
+    #[test]
+    fn zstd_request_encoding_omits_content_size_and_bounded_decode_handles_zstd_gzip_and_bombs() {
+        use std::io::Write;
+        let payload = br#"{"model":"gpt-6.1-terra","stream":true,"store":false}"#;
+        let compressed = compress_zstd(payload).unwrap();
+        assert_eq!(&compressed[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+        // 流式帧不声明 content-size（Single_Segment_flag 与 FCS_flag 均为 0）
+        assert_eq!(compressed[4] & 0xE0, 0);
+        assert_eq!(
+            decode_bounded(&compressed, ResponseEncoding::Zstd, MAX_BODY).unwrap(),
+            payload
+        );
+
+        let sse =
+            br#"data: {"type":"response.completed","response":{"status":"completed","model":"m"}}
+
+"#;
+        let sse_zstd = compress_zstd(sse).unwrap();
+        let mut multi_zstd = sse_zstd.clone();
+        multi_zstd.extend_from_slice(&compress_zstd(b"").unwrap());
+        let decoded_zstd = decode_bounded(&multi_zstd, ResponseEncoding::Zstd, MAX_BODY).unwrap();
+        assert_eq!(parse_completion(&decoded_zstd).unwrap(), Some("m".into()));
+
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_enc.write_all(sse).unwrap();
+        let sse_gz = gz_enc.finish().unwrap();
+        let mut multi_gz = sse_gz;
+        let mut gz_empty =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_empty.write_all(b"").unwrap();
+        multi_gz.extend_from_slice(&gz_empty.finish().unwrap());
+        let decoded_gz = decode_bounded(&multi_gz, ResponseEncoding::Gzip, MAX_BODY).unwrap();
+        assert_eq!(parse_completion(&decoded_gz).unwrap(), Some("m".into()));
+
+        // 压缩的 401 token_revoked 错误体（zstd 与 gzip）均须正确分类
+        let err_json = br#"{"error":{"code":"token_revoked","message":"fixture-secret"}}"#;
+        let err_zstd = compress_zstd(err_json).unwrap();
+        let err_from_zstd = http_failure(
+            401,
+            &decode_error_body(&err_zstd, ResponseEncoding::Zstd),
+            None,
+        );
+        assert_eq!(err_from_zstd.kind, "authentication");
+        assert_eq!(err_from_zstd.code, Some("token_revoked"));
+
+        let mut err_gz_enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        err_gz_enc.write_all(err_json).unwrap();
+        let err_gz = err_gz_enc.finish().unwrap();
+        let err_from_gz = http_failure(
+            401,
+            &decode_error_body(&err_gz, ResponseEncoding::Gzip),
+            None,
+        );
+        assert_eq!(err_from_gz.kind, "authentication");
+        assert_eq!(err_from_gz.code, Some("token_revoked"));
+
+        // 超限压缩炸弹（zstd 与 gzip）必须被拒绝，不能展开进内存
+        let bomb_raw = vec![b'a'; MAX_ERROR_BODY + 1024];
+        let bomb_zstd = compress_zstd(&bomb_raw).unwrap();
+        assert!(bomb_zstd.len() < MAX_ERROR_BODY);
+        assert!(decode_bounded(&bomb_zstd, ResponseEncoding::Zstd, MAX_ERROR_BODY).is_err());
+
+        let mut bomb_gz_enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        bomb_gz_enc.write_all(&bomb_raw).unwrap();
+        let bomb_gz = bomb_gz_enc.finish().unwrap();
+        assert!(bomb_gz.len() < MAX_ERROR_BODY);
+        assert!(decode_bounded(&bomb_gz, ResponseEncoding::Gzip, MAX_ERROR_BODY).is_err());
+
+        // 响应头编码解析
+        let mut h = HeaderMap::new();
+        assert_eq!(response_encoding(&h), ResponseEncoding::Identity);
+        h.insert("content-encoding", HeaderValue::from_static("zstd"));
+        assert_eq!(response_encoding(&h), ResponseEncoding::Zstd);
+        h.insert("content-encoding", HeaderValue::from_static("GZIP"));
+        assert_eq!(response_encoding(&h), ResponseEncoding::Gzip);
+        h.insert("content-encoding", HeaderValue::from_static("br"));
+        assert_eq!(response_encoding(&h), ResponseEncoding::Unsupported);
+        h.append("content-encoding", HeaderValue::from_static("gzip"));
+        assert_eq!(response_encoding(&h), ResponseEncoding::Unsupported);
     }
     #[test]
     fn revocation_401_and_sse_errors_preserve_allowlisted_code_without_leaking_text() {

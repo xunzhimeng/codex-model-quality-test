@@ -274,7 +274,13 @@ class Host:
             req=params['request'];headers={k.lower():bytes(v).decode() for k,v in req['headers']}
             assert req['method']=='POST' and req['url']=='https://chatgpt.com/backend-api/codex/responses'
             assert headers['authorization']=='Bearer '+self.export_token and headers['chatgpt-account-id']=='fixture-upstream'
-            document=json.loads(body);assert document['stream'] and document['store'] is False
+            if headers.get('content-encoding')=='zstd':
+                import io, zstandard
+                with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(body)) as zr:
+                    document=json.loads(zr.read())
+            else:
+                document=json.loads(body)
+            assert document['stream'] and document['store'] is False
             continued='x-codex-turn-state' in headers
             if continued:
                 assert headers['x-codex-turn-state']=='ticket-first' and headers['cookie']=='__oailb=route-fixture'

@@ -552,11 +552,15 @@ impl App {
             .as_ref()
             .and_then(|ctx| ctx.turn_state_wake.as_ref())
         {
-            record.metrics["turn_state_wakeup"] = json!({
+            let mut info = json!({
                 "transport": wake.transport,
                 "distinct_sessions": wake.distinct_sessions,
                 "distinct_tokens": wake.distinct_tokens,
             });
+            if wake.session_streak > 0 {
+                info["session_streak"] = json!(wake.session_streak);
+            }
+            record.metrics["turn_state_wakeup"] = info;
         }
         // 先检查结果容量，不在监控停用的宿主回调期间持有历史锁。
         record = {

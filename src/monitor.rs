@@ -25,14 +25,21 @@ const IDLE_WAKE_DELAY_MAX_MS: u64 = 10 * MINUTE;
 const ACTIVE_TRAFFIC_DEFER_MS: u64 = MINUTE;
 const MAX_ACTIVE_TRAFFIC_DEFER_MS: u64 = 3 * MINUTE;
 const WS_ROTATION_MIN_DISTINCT_SESSIONS: u64 = 10;
+const WS_ROTATION_MIN_SESSION_STREAK: u64 = 5;
 const HTTP_ROTATION_WAKE_COOLDOWN_MS: u64 = 15 * MINUTE;
 const WS_ROTATION_WAKE_COOLDOWN_MS: u64 = 30 * MINUTE;
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnStateWake {
     pub transport: String,
     pub distinct_sessions: u64,
     pub distinct_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub session_streak: u64,
 }
 
 impl TurnStateWake {
@@ -52,15 +59,23 @@ impl TurnStateWake {
             .get("distinctTokens")
             .and_then(Value::as_u64)
             .unwrap_or(distinct_sessions);
+        let session_streak = check
+            .get("sessionStreak")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let triggers = match transport {
             "http_sse" => distinct_sessions >= 1,
-            "websocket" => distinct_sessions >= WS_ROTATION_MIN_DISTINCT_SESSIONS,
+            "websocket" => {
+                distinct_sessions >= WS_ROTATION_MIN_DISTINCT_SESSIONS
+                    || session_streak >= WS_ROTATION_MIN_SESSION_STREAK
+            }
             _ => false,
         };
         triggers.then(|| Self {
             transport: transport.to_owned(),
             distinct_sessions,
             distinct_tokens,
+            session_streak,
         })
     }
 
@@ -1776,6 +1791,7 @@ mod tests {
                 transport: "http_sse".into(),
                 distinct_sessions: 1,
                 distinct_tokens: 1,
+                session_streak: 0,
             }),
         };
         status.defer_for_active_traffic(10_000, &snap1);
@@ -1867,6 +1883,31 @@ mod tests {
         .expect("ws >=10 distinct sessions should wake");
         assert_eq!(ws.cooldown_ms(), WS_ROTATION_WAKE_COOLDOWN_MS);
         assert_eq!(ws.distinct_tokens, 11);
+        assert_eq!(ws.session_streak, 0);
+        // 单会话连续 rotated：4 次不触发，5 次触发（旧载荷无 sessionStreak 默认 0）
+        assert!(
+            TurnStateWake::from_payload(
+                br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":4}}"#
+            )
+            .is_none()
+        );
+        let streak = TurnStateWake::from_payload(
+            br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":5}}"#,
+        )
+        .expect("ws sessionStreak >=5 should wake");
+        assert_eq!(streak.session_streak, 5);
+        assert_eq!(streak.cooldown_ms(), WS_ROTATION_WAKE_COOLDOWN_MS);
+        // 旧持久状态反序列化兼容（缺 session_streak 默认 0 且 0 不序列化）
+        let legacy: TurnStateWake = serde_json::from_str(
+            r#"{"transport":"websocket","distinct_sessions":10,"distinct_tokens":11}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.session_streak, 0);
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("session_streak")
+        );
         let mut status = AccountState::default();
         assert!(status.turn_state_cooldown_elapsed(100_000, http.cooldown_ms()));
         status.last_turn_state_wake_ms = Some(100_000);
