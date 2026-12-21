@@ -499,7 +499,14 @@ impl App {
                     .proxy_endpoint
                     .as_ref()
                     .is_some_and(|s| !s.is_empty()),
-                account.enabled && use_host_transport(scheduled, request.client_key_id.as_deref()),
+                account.enabled
+                    && use_host_transport(
+                        scheduled
+                            && !monitor_generation
+                                .as_ref()
+                                .is_some_and(|ctx| ctx.busy_fallback),
+                        request.client_key_id.as_deref(),
+                    ),
                 allow_disabled,
             )
             .await;
@@ -534,6 +541,12 @@ impl App {
             record.metrics["quota_recheck"] = json!(true);
         } else if monitor_generation.as_ref().is_some_and(|ctx| ctx.awakened) {
             record.metrics["idle_wakeup"] = json!(true);
+        }
+        if monitor_generation
+            .as_ref()
+            .is_some_and(|ctx| ctx.busy_fallback)
+        {
+            record.metrics["busy_fallback"] = json!(true);
         }
         // 先检查结果容量，不在监控停用的宿主回调期间持有历史锁。
         record = {

@@ -327,7 +327,9 @@ class Host:
                 assert query=={'accountId':[account_id],'page':['1'],'pageSize':['1']}
                 self.existence_checks.append(account_id)
                 code,envelope=self.existence.get(account_id,(200,None))
+                total=getattr(self,'active_leases',{}).get(account_id)
                 data={'accountId':account_id,'items':[]}
+                if total is not None: data['total']=total
             elif uri.path=='/api/admin/accounts/export':
                 assert parse_qs(uri.query)=={'accountIds':['fixture-account'],'confirm':['export_sensitive_accounts']}
                 assert params['method']=='GET' and not body
@@ -2242,6 +2244,43 @@ class Integration(unittest.TestCase):
         self.host.call('plugin.reconcile',stage='maintenance')
         self.assertEqual(self.monitor_snapshot()['total_runs'],1)
         self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('idle_deferred_since_ms'))
+    def test_keyed_monitor_probe_caps_active_traffic_deferral(self):
+        # 1. 默认任务（allow_busy_probe 未开启）保持顺延防撞车，即使超过 3 分钟也不绕过宿主租约。
+        self.configure_monitor(auto_disable=False,interval_minutes=10)
+        self.host.active_leases={'fixture-account':1}
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        state=self.task_state()['accounts']['fixture-account']
+        first_defer=state.get('active_defer_since_ms')
+        self.assertIsNotNone(first_defer)
+        state['active_defer_since_ms']=int(time.time()*1000)-3*60*1000-1000
+        state['next_due_ms']=int(time.time()*1000)-1000
+        self.host.states['monitor']['version']+=1
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+        self.assertEqual(self.host.export_count,0)
+        # 2. 显式开启 allow_busy_probe 的带 Key 任务：3 分钟内仍顺延；达上限后走本地账号代理兜底执行并清零。
+        self.configure_monitor(auto_disable=False,interval_minutes=10,allow_busy_probe=True)
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        state=self.task_state()['accounts']['fixture-account']
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+        first_defer=state.get('active_defer_since_ms')
+        self.assertIsNotNone(first_defer)
+        state['next_due_ms']=int(time.time()*1000)-1000
+        self.host.states['monitor']['version']+=1
+        self.host.call('plugin.reconcile',stage='maintenance')
+        state=self.task_state()['accounts']['fixture-account']
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+        self.assertEqual(state['active_defer_since_ms'],first_defer)
+        state['active_defer_since_ms']=int(time.time()*1000)-3*60*1000-1000
+        state['next_due_ms']=int(time.time()*1000)-1000
+        self.host.states['monitor']['version']+=1
+        self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+        self.assertEqual(self.host.export_count,1)
+        self.assertEqual(len(self.host.account_http),0)
+        self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('active_defer_since_ms'))
+        last_record=self.host.call('GET','history')[1]['records'][-1]
+        self.assertTrue(last_record['metrics'].get('busy_fallback'))
     def test_custom_bank_compare_and_swap(self):
         q={'id':'custom_sum','title':'加法','category':'数学','prompt':'17+28，只输出整数','answer':'45'}
         self.assertEqual(self.host.call('POST','questions',{'questions':[q],'expected_version':None})[0],200)

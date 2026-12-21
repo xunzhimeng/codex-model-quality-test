@@ -23,6 +23,20 @@ const MINUTE: u64 = 60_000;
 const IDLE_WAKE_DELAY_MIN_MS: u64 = MINUTE;
 const IDLE_WAKE_DELAY_MAX_MS: u64 = 10 * MINUTE;
 const ACTIVE_TRAFFIC_DEFER_MS: u64 = MINUTE;
+const MAX_ACTIVE_TRAFFIC_DEFER_MS: u64 = 3 * MINUTE;
+
+fn should_defer_for_active_traffic(
+    allow_busy_probe: bool,
+    has_client_key: bool,
+    active_defer_since_ms: Option<u64>,
+    now: u64,
+) -> bool {
+    if !allow_busy_probe || !has_client_key {
+        return true;
+    }
+    active_defer_since_ms
+        .is_none_or(|since| now.saturating_sub(since) < MAX_ACTIVE_TRAFFIC_DEFER_MS)
+}
 
 fn sample_idle_wake_delay_ms() -> u64 {
     let bytes = uuid::Uuid::new_v4().into_bytes();
@@ -139,6 +153,8 @@ pub struct Settings {
     pub idle_backoff: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quota_recheck: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_busy_probe: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -157,6 +173,7 @@ impl Default for Settings {
             confirmation_delay_seconds: default_confirmation_delay(),
             idle_backoff: false,
             quota_recheck: false,
+            allow_busy_probe: false,
         }
     }
 }
@@ -189,6 +206,9 @@ impl Settings {
         }
         if self.group_ids.is_empty() && !self.excluded_account_ids.is_empty() {
             return Err("仅分组监控可排除账号".into());
+        }
+        if self.allow_busy_probe && self.client_key_id.is_none() {
+            return Err("忙碌直连兜底探针须绑定 API Key（系统内部通道不支持）".into());
         }
         for (label, ids) in [
             ("监控账号", &self.account_ids),
@@ -266,6 +286,8 @@ pub struct AccountState {
     pub active: Option<ActiveRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_deferred_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_defer_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub idle_backoff_level: u8,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -319,26 +341,19 @@ impl AccountState {
             active.valid = false;
         }
     }
-    fn defer_for_active_traffic(
-        &mut self,
-        now: u64,
-        prev_confirm_due: Option<u64>,
-        prev_quota_wait: Option<quota::Wait>,
-        prev_wake_pending: bool,
-        prev_idle_deferred: Option<u64>,
-        prev_idle_level: u8,
-    ) {
+    fn defer_for_active_traffic(&mut self, now: u64, snap: &DeferSnapshot) {
         let defer_until = now.saturating_add(ACTIVE_TRAFFIC_DEFER_MS);
         self.active = None;
-        if let Some(confirm) = prev_confirm_due {
+        if let Some(confirm) = snap.confirm_due_ms {
             self.confirm_due_ms = Some(confirm.max(defer_until));
         } else {
             self.next_due_ms = defer_until;
         }
-        self.quota_wait = prev_quota_wait;
-        self.wake_pending = prev_wake_pending;
-        self.idle_deferred_since_ms = prev_idle_deferred;
-        self.idle_backoff_level = prev_idle_level;
+        self.quota_wait = snap.quota_wait.clone();
+        self.wake_pending = snap.wake_pending;
+        self.idle_deferred_since_ms = snap.idle_deferred_since_ms;
+        self.idle_backoff_level = snap.idle_backoff_level;
+        self.active_defer_since_ms = Some(snap.active_defer_since_ms.unwrap_or(now));
     }
     fn count(&mut self, now: u64) {
         if self.count_day != day(now) {
@@ -523,6 +538,7 @@ struct DeferSnapshot {
     wake_pending: bool,
     idle_deferred_since_ms: Option<u64>,
     idle_backoff_level: u8,
+    active_defer_since_ms: Option<u64>,
 }
 #[derive(Clone)]
 pub struct RunContext {
@@ -531,6 +547,7 @@ pub struct RunContext {
     dynamic: bool,
     pub awakened: bool,
     pub quota_recheck: bool,
+    pub busy_fallback: bool,
     defer_snapshot: Option<DeferSnapshot>,
 }
 #[derive(Default)]
@@ -844,6 +861,7 @@ impl Monitor {
         for status in state.accounts.values_mut() {
             status.reset_confirmation();
             status.reset_idle_backoff();
+            status.active_defer_since_ms = None;
             if !same_target {
                 status.quota_wait = None;
             }
@@ -972,6 +990,7 @@ impl Monitor {
                 if let Some(status) = state.accounts.get_mut(&id) {
                     status.reset_confirmation();
                     status.reset_idle_backoff();
+                    status.active_defer_since_ms = None;
                     if !request.paused {
                         status.schedule_regular(now_ms(), state.settings.interval_minutes);
                     }
@@ -1081,14 +1100,7 @@ impl Monitor {
                     status.daily_runs = status.daily_runs.saturating_sub(1);
                 }
             }
-            status.defer_for_active_traffic(
-                now,
-                snap.confirm_due_ms,
-                snap.quota_wait.clone(),
-                snap.wake_pending,
-                snap.idle_deferred_since_ms,
-                snap.idle_backoff_level,
-            );
+            status.defer_for_active_traffic(now, snap);
             record.metrics["monitor"] = json!({
                 "task_id": context.task_id,
                 "task_name": task_name,
@@ -1120,6 +1132,7 @@ impl Monitor {
         status.streak = 0;
         status.confirm_due_ms = None;
         status.reset_idle_backoff();
+        status.active_defer_since_ms = None;
         status.next_due_ms = now + u64::from(state.settings.interval_minutes) * MINUTE;
         let policy = state.settings.degradation_policy;
         let threshold = policy.threshold();
@@ -1478,10 +1491,12 @@ impl Monitor {
             let prev_wake_pending = status.wake_pending;
             let prev_idle_deferred = status.idle_deferred_since_ms;
             let prev_idle_level = status.idle_backoff_level;
+            let prev_active_defer_since = status.active_defer_since_ms;
             let confirmation = status.confirm_due_ms.take().is_some();
             let quota_recheck = status.quota_wait.take().is_some() && state.settings.quota_recheck;
             let awakened = status.wake_pending && !quota_recheck;
             status.reset_idle_backoff();
+            status.active_defer_since_ms = None;
             status.active = Some(ActiveRun {
                 id: request_id.clone(),
                 started_ms: now,
@@ -1497,14 +1512,23 @@ impl Monitor {
                 wake_pending: prev_wake_pending,
                 idle_deferred_since_ms: prev_idle_deferred,
                 idle_backoff_level: prev_idle_level,
+                active_defer_since_ms: prev_active_defer_since,
             };
+            let check_active = should_defer_for_active_traffic(
+                state.settings.allow_busy_probe,
+                state.settings.client_key_id.is_some(),
+                prev_active_defer_since,
+                now,
+            );
+            let busy_fallback = !check_active;
             let context = RunContext {
                 task_id: task.id.clone(),
                 generation: state.generation.clone(),
                 dynamic: !state.settings.group_ids.is_empty(),
                 awakened,
                 quota_recheck,
-                defer_snapshot: Some(defer_snapshot),
+                busy_fallback,
+                defer_snapshot: Some(defer_snapshot.clone()),
             };
             let job = (
                 id,
@@ -1512,40 +1536,23 @@ impl Monitor {
                 state.settings.model.clone(),
                 context,
                 state.settings.client_key_id.clone(),
-                (
-                    prev_confirm_due,
-                    prev_quota_wait,
-                    prev_wake_pending,
-                    prev_idle_deferred,
-                    prev_idle_level,
-                ),
+                defer_snapshot,
+                check_active,
             );
             self.persist(host, &registry, version).await?;
             break job;
         };
-        // 真正发出定时探针前，确认目标账号当前没有在途业务请求（如流式 WS），避免与活跃会话并发叠打。
-        if accounts::has_active_leases(host, &job.0).await == Some(true) {
+        // 仅当任务显式开启 allow_busy_probe 且绑定了 API Key，并在途顺延达到上限时，
+        // 才跳过 has_active_leases 并回退到本地账号代理直连，避免高吞吐账号被永久饿死；
+        // 默认任务和系统内部通道仍保持宿主独占租约防撞车。
+        if job.6 && accounts::has_active_leases(host, &job.0).await == Some(true) {
             let _guard = self.lock.lock().await;
             let (mut registry, version) = self.load(host).await?;
             if let Some(task) = registry.tasks.iter_mut().find(|t| t.id == job.3.task_id)
                 && let Some(status) = task.state.accounts.get_mut(&job.0)
                 && status.active.as_ref().is_some_and(|r| r.id == job.1)
             {
-                let (
-                    prev_confirm_due,
-                    prev_quota_wait,
-                    prev_wake_pending,
-                    prev_idle_deferred,
-                    prev_idle_level,
-                ) = job.5;
-                status.defer_for_active_traffic(
-                    now_ms(),
-                    prev_confirm_due,
-                    prev_quota_wait,
-                    prev_wake_pending,
-                    prev_idle_deferred,
-                    prev_idle_level,
-                );
+                status.defer_for_active_traffic(now_ms(), &job.5);
                 self.persist(host, &registry, version).await?;
             }
             return Ok(());
@@ -1611,7 +1618,15 @@ mod tests {
             next_due_ms: 999_999,
             ..Default::default()
         };
-        status.defer_for_active_traffic(10_000, Some(12_000), None, true, Some(5_000), 2);
+        let snap1 = DeferSnapshot {
+            confirm_due_ms: Some(12_000),
+            quota_wait: None,
+            wake_pending: true,
+            idle_deferred_since_ms: Some(5_000),
+            idle_backoff_level: 2,
+            active_defer_since_ms: None,
+        };
+        status.defer_for_active_traffic(10_000, &snap1);
         assert!(status.active.is_none());
         assert_eq!(
             status.confirm_due_ms,
@@ -1620,12 +1635,56 @@ mod tests {
         assert!(status.wake_pending);
         assert_eq!(status.idle_deferred_since_ms, Some(5_000));
         assert_eq!(status.idle_backoff_level, 2);
+        assert_eq!(status.active_defer_since_ms, Some(10_000));
+
+        let snap2 = DeferSnapshot {
+            active_defer_since_ms: status.active_defer_since_ms,
+            ..snap1
+        };
+        status.defer_for_active_traffic(70_000, &snap2);
+        assert_eq!(status.active_defer_since_ms, Some(10_000));
+        assert!(should_defer_for_active_traffic(
+            true,
+            true,
+            status.active_defer_since_ms,
+            10_000 + MAX_ACTIVE_TRAFFIC_DEFER_MS - 1
+        ));
+        assert!(!should_defer_for_active_traffic(
+            true,
+            true,
+            status.active_defer_since_ms,
+            10_000 + MAX_ACTIVE_TRAFFIC_DEFER_MS
+        ));
+        assert!(should_defer_for_active_traffic(
+            false,
+            true,
+            status.active_defer_since_ms,
+            10_000 + MAX_ACTIVE_TRAFFIC_DEFER_MS * 10
+        ));
+        assert!(should_defer_for_active_traffic(
+            true,
+            false,
+            status.active_defer_since_ms,
+            10_000 + MAX_ACTIVE_TRAFFIC_DEFER_MS * 10
+        ));
+        status.reset_idle_backoff();
+        status.active_defer_since_ms = None;
+        assert!(status.active_defer_since_ms.is_none());
 
         let mut regular = AccountState::default();
-        regular.defer_for_active_traffic(20_000, None, None, true, None, 0);
+        let regular_snap = DeferSnapshot {
+            confirm_due_ms: None,
+            quota_wait: None,
+            wake_pending: true,
+            idle_deferred_since_ms: None,
+            idle_backoff_level: 0,
+            active_defer_since_ms: None,
+        };
+        regular.defer_for_active_traffic(20_000, &regular_snap);
         assert_eq!(regular.next_due_ms, 20_000 + ACTIVE_TRAFFIC_DEFER_MS);
         assert!(regular.confirm_due_ms.is_none());
         assert!(regular.wake_pending);
+        assert_eq!(regular.active_defer_since_ms, Some(20_000));
     }
     #[test]
     fn quiet_hours_cross_midnight_and_beijing_day_boundary() {
