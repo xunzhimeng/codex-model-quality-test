@@ -548,6 +548,16 @@ impl App {
         {
             record.metrics["busy_fallback"] = json!(true);
         }
+        if let Some(wake) = monitor_generation
+            .as_ref()
+            .and_then(|ctx| ctx.turn_state_wake.as_ref())
+        {
+            record.metrics["turn_state_wakeup"] = json!({
+                "transport": wake.transport,
+                "distinct_sessions": wake.distinct_sessions,
+                "distinct_tokens": wake.distinct_tokens,
+            });
+        }
         // 先检查结果容量，不在监控停用的宿主回调期间持有历史锁。
         record = {
             let _guard = self.history.lock().await;

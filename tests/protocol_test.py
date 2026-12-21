@@ -362,14 +362,14 @@ class Host:
                 'role':'primary','window_seconds':18000,'used_percent':used_percent,'reset_at_ms':None,
                 'limit_reached':limit_reached}
         self.quota_details.update(observed_at_ms=observed_at_ms,limit_reached=limit_reached,windows=[window])
-    def completed(self, request_id, account_id='fixture-account', completed_at_ms=None, *, outcome='succeeded'):
+    def completed(self, request_id, account_id='fixture-account', completed_at_ms=None, *, outcome='succeeded', body=None):
         data={'event_id':request_id+':terminal','request_id':request_id,'config_revision':1,
               'operation':'generate','provider':'openai','account_id':account_id,
               'client_key_id':'fixture-key','upstream_model':'fixture-model',
               'completed_at_ms':int(time.time()*1000) if completed_at_ms is None else completed_at_ms,
               'terminal':{'outcome':outcome,'send_state':'sent','attempt_count':1,
                           'client_status_code':200 if outcome=='succeeded' else 503},'usage':{}}
-        return self.call('observer.observe',stage='observation',params={'event':'request_completed','data':data})
+        return self.call('observer.observe',stage='observation',body=body,params={'event':'request_completed','data':data})
     def call(self, method, path=None, body=None, stage='management', *, params=None):
         if path is not None:
             assert (method, path) in self.routes, 'request is not a registered relative route'
@@ -2281,6 +2281,31 @@ class Integration(unittest.TestCase):
         self.assertIsNone(self.task_state()['accounts']['fixture-account'].get('active_defer_since_ms'))
         last_record=self.host.call('GET','history')[1]['records'][-1]
         self.assertTrue(last_record['metrics'].get('busy_fallback'))
+    def test_turn_state_rotation_accelerates_probe_with_cooldown(self):
+        self.host.ticket_second='ticket-first'
+        self.configure_monitor(auto_disable=False,interval_minutes=30,idle_backoff=True)
+        # WS 9 会话不触发
+        self.host.completed('ws-9',body={'turnStateCheck':{'status':'rotated','transport':'websocket','distinctSessions':9,'distinctTokens':9}})
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+        # HTTP SSE 1 次完整基线 rotated 立即 0 延迟触发复核（含独立 metrics.turn_state_wakeup）
+        self.host.completed('http-rot-1',body={'turnStateCheck':{'status':'rotated','transport':'http_sse','distinctSessions':1,'distinctTokens':1}})
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+        self.assertEqual(self.host.export_count,1)
+        rec=self.host.call('GET','history')[1]['records'][0]
+        self.assertEqual(rec['metrics'].get('turn_state_wakeup'),{'transport':'http_sse','distinct_sessions':1,'distinct_tokens':1})
+        self.assertIsNotNone(self.task_state()['accounts']['fixture-account'].get('last_turn_state_wake_ms'))
+        # 冷却期内不再风暴触发（即使 WS 达 10 会话）
+        self.host.completed('ws-10-cool',body={'turnStateCheck':{'status':'rotated','transport':'websocket','distinctSessions':10,'distinctTokens':11}})
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+        # 超过 30 分钟冷却后，WS >= 10 会话立即再次触发
+        state=self.task_state()['accounts']['fixture-account']
+        state['last_turn_state_wake_ms']=int(time.time()*1000)-31*60*1000
+        self.host.states['monitor']['version']+=1
+        self.host.call('plugin.reconcile',stage='maintenance')  # 刷新内存快筛索引
+        self.host.completed('ws-10-fire',body={'turnStateCheck':{'status':'rotated','transport':'websocket','distinctSessions':10,'distinctTokens':11}})
+        self.assertEqual(self.monitor_snapshot()['total_runs'],2)
+        ws_rec=self.host.call('GET','history')[1]['records'][-1]
+        self.assertEqual(ws_rec['metrics'].get('turn_state_wakeup'),{'transport':'websocket','distinct_sessions':10,'distinct_tokens':11})
     def test_custom_bank_compare_and_swap(self):
         q={'id':'custom_sum','title':'加法','category':'数学','prompt':'17+28，只输出整数','answer':'45'}
         self.assertEqual(self.host.call('POST','questions',{'questions':[q],'expected_version':None})[0],200)

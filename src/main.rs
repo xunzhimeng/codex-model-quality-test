@@ -95,14 +95,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && let Some(id) = event.account_id.as_deref()
                     && event.terminal.send_state != gateway_plugin_sdk::SendState::NotSent
                 {
+                    let succeeded = event.terminal.outcome
+                        == gateway_plugin_sdk::call::observation::RequestOutcome::Succeeded;
+                    let turn_state = succeeded
+                        .then(|| monitor::TurnStateWake::from_payload(&call.payload))
+                        .flatten();
                     app.monitor
                         .wake(
                             &app,
                             &call.host,
                             id,
                             event.completed_at_ms,
-                            event.terminal.outcome
-                                == gateway_plugin_sdk::call::observation::RequestOutcome::Succeeded,
+                            succeeded,
+                            turn_state,
                         )
                         .await
                         .map_err(|error| {

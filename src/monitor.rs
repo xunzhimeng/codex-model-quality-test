@@ -24,6 +24,54 @@ const IDLE_WAKE_DELAY_MIN_MS: u64 = MINUTE;
 const IDLE_WAKE_DELAY_MAX_MS: u64 = 10 * MINUTE;
 const ACTIVE_TRAFFIC_DEFER_MS: u64 = MINUTE;
 const MAX_ACTIVE_TRAFFIC_DEFER_MS: u64 = 3 * MINUTE;
+const WS_ROTATION_MIN_DISTINCT_SESSIONS: u64 = 10;
+const HTTP_ROTATION_WAKE_COOLDOWN_MS: u64 = 15 * MINUTE;
+const WS_ROTATION_WAKE_COOLDOWN_MS: u64 = 30 * MINUTE;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStateWake {
+    pub transport: String,
+    pub distinct_sessions: u64,
+    pub distinct_tokens: u64,
+}
+
+impl TurnStateWake {
+    /// 解析宿主 `observer.observe` 附带的安全摘要载荷；旧宿主发空载荷时直接返回 None。
+    pub fn from_payload(payload: &[u8]) -> Option<Self> {
+        if payload.is_empty() || payload.len() > 4096 {
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(payload).ok()?;
+        let check = parsed.get("turnStateCheck")?.as_object()?;
+        if check.get("status").and_then(Value::as_str) != Some("rotated") {
+            return None;
+        }
+        let transport = check.get("transport").and_then(Value::as_str)?;
+        let distinct_sessions = check.get("distinctSessions").and_then(Value::as_u64)?;
+        let distinct_tokens = check
+            .get("distinctTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(distinct_sessions);
+        let triggers = match transport {
+            "http_sse" => distinct_sessions >= 1,
+            "websocket" => distinct_sessions >= WS_ROTATION_MIN_DISTINCT_SESSIONS,
+            _ => false,
+        };
+        triggers.then(|| Self {
+            transport: transport.to_owned(),
+            distinct_sessions,
+            distinct_tokens,
+        })
+    }
+
+    pub(crate) fn cooldown_ms(&self) -> u64 {
+        if self.transport == "http_sse" {
+            HTTP_ROTATION_WAKE_COOLDOWN_MS
+        } else {
+            WS_ROTATION_WAKE_COOLDOWN_MS
+        }
+    }
+}
 
 fn should_defer_for_active_traffic(
     allow_busy_probe: bool,
@@ -288,6 +336,10 @@ pub struct AccountState {
     pub idle_deferred_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_defer_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state_wake: Option<TurnStateWake>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_state_wake_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub idle_backoff_level: u8,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -334,6 +386,16 @@ impl AccountState {
         self.wake_pending = true;
         self.next_due_ms = now.saturating_add(delay_ms);
     }
+    fn request_turn_state_wake(&mut self, now: u64, wake: TurnStateWake) {
+        self.reset_idle_backoff();
+        // 被动换票异常需 0 延迟加速复核，不走 1–10 分钟随机空闲延迟。
+        self.turn_state_wake = Some(wake);
+        self.next_due_ms = now;
+    }
+    fn turn_state_cooldown_elapsed(&self, now: u64, cooldown_ms: u64) -> bool {
+        self.last_turn_state_wake_ms
+            .is_none_or(|last| now.saturating_sub(last) >= cooldown_ms)
+    }
     fn reset_confirmation(&mut self) {
         self.streak = 0;
         self.confirm_due_ms = None;
@@ -354,6 +416,7 @@ impl AccountState {
         self.idle_deferred_since_ms = snap.idle_deferred_since_ms;
         self.idle_backoff_level = snap.idle_backoff_level;
         self.active_defer_since_ms = Some(snap.active_defer_since_ms.unwrap_or(now));
+        self.turn_state_wake = snap.turn_state_wake.clone();
     }
     fn count(&mut self, now: u64) {
         if self.count_day != day(now) {
@@ -463,7 +526,14 @@ async fn account_has_requests(
     Some(!page.items.is_empty())
 }
 impl Registry {
-    fn request_wake(&mut self, id: &str, completed: u64, succeeded: bool, now: u64) -> bool {
+    fn request_wake(
+        &mut self,
+        id: &str,
+        completed: u64,
+        succeeded: bool,
+        now: u64,
+        turn_state: Option<&TurnStateWake>,
+    ) -> bool {
         let mut changed = false;
         for task in &mut self.tasks {
             let state = &mut task.state;
@@ -478,9 +548,23 @@ impl Registry {
                 && !status.paused
                 && status.active.is_none()
                 && status.confirm_due_ms.is_none()
-                && !status.wake_pending
+                && status.action != "disabled"
                 && state.settings.release(now, status) == now
             {
+                let tsc_wake = turn_state.filter(|signal| {
+                    succeeded
+                        && status.turn_state_wake.is_none()
+                        && status.quota_wait.is_none()
+                        && status.turn_state_cooldown_elapsed(now, signal.cooldown_ms())
+                });
+                if let Some(signal) = tsc_wake {
+                    status.request_turn_state_wake(now, signal.clone());
+                    changed = true;
+                    continue;
+                }
+                if status.wake_pending || status.turn_state_wake.is_some() {
+                    continue;
+                }
                 let quota_wake = state.settings.quota_recheck
                     && status.quota_wait.as_ref().is_some_and(|w| {
                         succeeded && completed > w.since_ms && now >= w.not_before_ms
@@ -539,6 +623,7 @@ struct DeferSnapshot {
     idle_deferred_since_ms: Option<u64>,
     idle_backoff_level: u8,
     active_defer_since_ms: Option<u64>,
+    turn_state_wake: Option<TurnStateWake>,
 }
 #[derive(Clone)]
 pub struct RunContext {
@@ -548,6 +633,7 @@ pub struct RunContext {
     pub awakened: bool,
     pub quota_recheck: bool,
     pub busy_fallback: bool,
+    pub turn_state_wake: Option<TurnStateWake>,
     defer_snapshot: Option<DeferSnapshot>,
 }
 #[derive(Default)]
@@ -555,30 +641,58 @@ pub struct Monitor {
     lock: Mutex<()>,
     // 仅用于过滤无关完成通知，实际预约始终重读持久状态；冷启动前未知
     wake_accounts: std::sync::RwLock<Option<BTreeSet<String>>>,
+    // 面向所有可接收 turnStateCheck 异常唤醒的账号（含活跃号），存跨任务最早冷却起点
+    turn_state_accounts: std::sync::RwLock<Option<BTreeMap<String, Option<u64>>>>,
 }
 impl Monitor {
     fn index_waiting(&self, registry: &Registry) {
-        let ids = registry
+        let mut ids = BTreeSet::new();
+        let mut tsc_ids: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        for s in registry
             .tasks
             .iter()
             .map(|t| &t.state)
             .filter(|s| s.settings.scheduled && !s.paused && s.group_error.is_none())
-            .flat_map(|s| {
-                s.settings.account_ids.iter().filter(|id| {
-                    s.accounts.get(*id).is_some_and(|a| {
-                        !a.paused
-                            && !a.wake_pending
-                            && ((s.settings.quota_recheck && a.quota_wait.is_some())
-                                || (s.settings.idle_backoff && a.idle_deferred_since_ms.is_some()))
-                    })
-                })
-            })
-            .cloned()
-            .collect();
+        {
+            for id in &s.settings.account_ids {
+                let Some(a) = s.accounts.get(id) else {
+                    continue;
+                };
+                if a.paused {
+                    continue;
+                }
+                if !a.wake_pending
+                    && ((s.settings.quota_recheck && a.quota_wait.is_some())
+                        || (s.settings.idle_backoff && a.idle_deferred_since_ms.is_some()))
+                {
+                    ids.insert(id.clone());
+                }
+                if a.active.is_none()
+                    && a.confirm_due_ms.is_none()
+                    && a.quota_wait.is_none()
+                    && a.turn_state_wake.is_none()
+                    && a.action != "disabled"
+                {
+                    tsc_ids
+                        .entry(id.clone())
+                        .and_modify(|existing| {
+                            *existing = match (*existing, a.last_turn_state_wake_ms) {
+                                (None, _) | (_, None) => None,
+                                (Some(prev), Some(next)) => Some(prev.min(next)),
+                            };
+                        })
+                        .or_insert(a.last_turn_state_wake_ms);
+                }
+            }
+        }
         *self
             .wake_accounts
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(ids);
+        *self
+            .turn_state_accounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tsc_ids);
     }
     async fn persist(
         &self,
@@ -597,17 +711,31 @@ impl Monitor {
         id: &str,
         completed: u64,
         succeeded: bool,
+        turn_state: Option<TurnStateWake>,
     ) -> Result<(), String> {
-        if self
+        let normal_eligible = self
             .wake_accounts
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|ids| !ids.contains(id))
-        {
+            .is_none_or(|ids| ids.contains(id));
+        let now = now_ms();
+        let tsc_eligible = turn_state.as_ref().is_some_and(|signal| {
+            self.turn_state_accounts
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|map| {
+                    map.get(id).is_some_and(|last| {
+                        last.is_none_or(|ms| now.saturating_sub(ms) >= signal.cooldown_ms())
+                    })
+                })
+        });
+        if !normal_eligible && !tsc_eligible {
             return Ok(());
         }
-        self.schedule(app, host, Some((id, completed, succeeded)))
+        let filtered_tsc = tsc_eligible.then_some(turn_state).flatten();
+        self.schedule(app, host, Some((id, completed, succeeded, filtered_tsc)))
             .await
     }
     async fn load(&self, host: &HostClient) -> Result<(Registry, Option<u64>), String> {
@@ -862,6 +990,7 @@ impl Monitor {
             status.reset_confirmation();
             status.reset_idle_backoff();
             status.active_defer_since_ms = None;
+            status.turn_state_wake = None;
             if !same_target {
                 status.quota_wait = None;
             }
@@ -991,6 +1120,7 @@ impl Monitor {
                     status.reset_confirmation();
                     status.reset_idle_backoff();
                     status.active_defer_since_ms = None;
+                    status.turn_state_wake = None;
                     if !request.paused {
                         status.schedule_regular(now_ms(), state.settings.interval_minutes);
                     }
@@ -1133,6 +1263,10 @@ impl Monitor {
         status.confirm_due_ms = None;
         status.reset_idle_backoff();
         status.active_defer_since_ms = None;
+        status.turn_state_wake = None;
+        if context.turn_state_wake.is_some() {
+            status.last_turn_state_wake_ms = Some(now);
+        }
         status.next_due_ms = now + u64::from(state.settings.interval_minutes) * MINUTE;
         let policy = state.settings.degradation_policy;
         let threshold = policy.threshold();
@@ -1209,7 +1343,7 @@ impl Monitor {
         &self,
         app: &App,
         host: &HostClient,
-        event: Option<(&str, u64, bool)>,
+        event: Option<(&str, u64, bool, Option<TurnStateWake>)>,
     ) -> Result<(), String> {
         let mut quota_samples = BTreeMap::new();
         let mut due_results: BTreeMap<(String, String, String), Option<bool>> = BTreeMap::new();
@@ -1222,9 +1356,9 @@ impl Monitor {
             let _guard = self.lock.lock().await;
             let (mut registry, version) = self.load(host).await?;
             let now = now_ms();
-            if let Some((id, completed, succeeded)) = event {
+            if let Some((id, completed, succeeded, ref turn_state)) = event {
                 self.index_waiting(&registry);
-                if !registry.request_wake(id, completed, succeeded, now) {
+                if !registry.request_wake(id, completed, succeeded, now, turn_state.as_ref()) {
                     return Ok(());
                 }
             } else if !did_usage_phase
@@ -1249,6 +1383,7 @@ impl Monitor {
                 registry.sync_groups(result.as_ref(), now);
             }
             if event.is_none() {
+                self.index_waiting(&registry);
                 for task in &mut registry.tasks {
                     let state = &mut task.state;
                     state.last_tick_ms = Some(now);
@@ -1329,11 +1464,12 @@ impl Monitor {
                     let Some(status) = state.accounts.get(id) else {
                         continue;
                     };
-                    if event.is_some_and(|(target, _, _)| target != id || !status.wake_pending)
-                        || status
-                            .quota_wait
-                            .as_ref()
-                            .is_some_and(|wait| now < wait.not_before_ms)
+                    if event.as_ref().is_some_and(|(target, _, _, _)| {
+                        *target != id || !(status.wake_pending || status.turn_state_wake.is_some())
+                    }) || status
+                        .quota_wait
+                        .as_ref()
+                        .is_some_and(|wait| now < wait.not_before_ms)
                         || status.paused
                         || app.slots_full()
                         || active.contains(id)
@@ -1360,17 +1496,19 @@ impl Monitor {
             }
             due.sort_by_key(|(at, index, id)| {
                 let status = &registry.tasks[*index].state.accounts[id];
-                // 确认复测有时效，恢复额度的复测先于普通空闲唤醒和巡检
+                // 确认复测有时效，被动换票异常加速复核优先于额度复测与普通巡检
                 let priority = if status.confirm_due_ms.is_some() {
                     0
+                } else if status.turn_state_wake.is_some() {
+                    1
                 } else if registry.tasks[*index].state.settings.quota_recheck
                     && status.quota_wait.is_some()
                 {
-                    1
-                } else if status.wake_pending {
                     2
-                } else {
+                } else if status.wake_pending {
                     3
+                } else {
+                    4
                 };
                 (priority, *at)
             });
@@ -1381,6 +1519,7 @@ impl Monitor {
                     let status = &task.state.accounts[id];
                     if task.state.settings.idle_backoff
                         && !status.wake_pending
+                        && status.turn_state_wake.is_none()
                         && status.quota_wait.is_none()
                         && status.confirm_due_ms.is_none()
                         && status.idle_level() < MAX_IDLE_BACKOFF_STEPS
@@ -1461,6 +1600,7 @@ impl Monitor {
                     && state.settings.idle_backoff
                     && level < MAX_IDLE_BACKOFF_STEPS
                     && !status.wake_pending
+                    && status.turn_state_wake.is_none()
                     && due_results
                         .get(&(task.id.clone(), state.generation.clone(), id.clone()))
                         .copied()
@@ -1492,9 +1632,10 @@ impl Monitor {
             let prev_idle_deferred = status.idle_deferred_since_ms;
             let prev_idle_level = status.idle_backoff_level;
             let prev_active_defer_since = status.active_defer_since_ms;
+            let prev_turn_state_wake = status.turn_state_wake.take();
             let confirmation = status.confirm_due_ms.take().is_some();
             let quota_recheck = status.quota_wait.take().is_some() && state.settings.quota_recheck;
-            let awakened = status.wake_pending && !quota_recheck;
+            let awakened = status.wake_pending && !quota_recheck && prev_turn_state_wake.is_none();
             status.reset_idle_backoff();
             status.active_defer_since_ms = None;
             status.active = Some(ActiveRun {
@@ -1513,6 +1654,7 @@ impl Monitor {
                 idle_deferred_since_ms: prev_idle_deferred,
                 idle_backoff_level: prev_idle_level,
                 active_defer_since_ms: prev_active_defer_since,
+                turn_state_wake: prev_turn_state_wake.clone(),
             };
             let check_active = should_defer_for_active_traffic(
                 state.settings.allow_busy_probe,
@@ -1528,6 +1670,7 @@ impl Monitor {
                 awakened,
                 quota_recheck,
                 busy_fallback,
+                turn_state_wake: prev_turn_state_wake,
                 defer_snapshot: Some(defer_snapshot.clone()),
             };
             let job = (
@@ -1580,7 +1723,11 @@ impl Monitor {
                     status.active = None;
                     status.reset_confirmation();
                     status.last_status = "skipped".into();
-                    status.last_checked_ms = Some(now_ms());
+                    let finished_ms = now_ms();
+                    status.last_checked_ms = Some(finished_ms);
+                    if job.3.turn_state_wake.is_some() {
+                        status.last_turn_state_wake_ms = Some(finished_ms);
+                    }
                     state.last_error = Some(bounded_error(error));
                     self.persist(host, &registry, version).await?;
                 }
@@ -1625,8 +1772,14 @@ mod tests {
             idle_deferred_since_ms: Some(5_000),
             idle_backoff_level: 2,
             active_defer_since_ms: None,
+            turn_state_wake: Some(TurnStateWake {
+                transport: "http_sse".into(),
+                distinct_sessions: 1,
+                distinct_tokens: 1,
+            }),
         };
         status.defer_for_active_traffic(10_000, &snap1);
+        assert_eq!(status.turn_state_wake, snap1.turn_state_wake);
         assert!(status.active.is_none());
         assert_eq!(
             status.confirm_due_ms,
@@ -1679,12 +1832,51 @@ mod tests {
             idle_deferred_since_ms: None,
             idle_backoff_level: 0,
             active_defer_since_ms: None,
+            turn_state_wake: None,
         };
         regular.defer_for_active_traffic(20_000, &regular_snap);
         assert_eq!(regular.next_due_ms, 20_000 + ACTIVE_TRAFFIC_DEFER_MS);
         assert!(regular.confirm_due_ms.is_none());
         assert!(regular.wake_pending);
         assert_eq!(regular.active_defer_since_ms, Some(20_000));
+    }
+    #[test]
+    fn turn_state_wake_payload_thresholds_and_cooldown() {
+        assert!(TurnStateWake::from_payload(b"").is_none());
+        assert!(TurnStateWake::from_payload(b"not-json").is_none());
+        assert!(
+            TurnStateWake::from_payload(
+                br#"{"turnStateCheck":{"status":"omitted","transport":"http_sse","distinctSessions":5,"distinctTokens":5}}"#
+            )
+            .is_none()
+        );
+        let http = TurnStateWake::from_payload(
+            br#"{"turnStateCheck":{"status":"rotated","transport":"http_sse","distinctSessions":1,"distinctTokens":1,"suspected":false}}"#,
+        )
+        .expect("http_sse 1 rotated should wake");
+        assert_eq!(http.cooldown_ms(), HTTP_ROTATION_WAKE_COOLDOWN_MS);
+        assert!(
+            TurnStateWake::from_payload(
+                br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":9,"distinctTokens":9}}"#
+            )
+            .is_none()
+        );
+        let ws = TurnStateWake::from_payload(
+            br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":10,"distinctTokens":11}}"#,
+        )
+        .expect("ws >=10 distinct sessions should wake");
+        assert_eq!(ws.cooldown_ms(), WS_ROTATION_WAKE_COOLDOWN_MS);
+        assert_eq!(ws.distinct_tokens, 11);
+        let mut status = AccountState::default();
+        assert!(status.turn_state_cooldown_elapsed(100_000, http.cooldown_ms()));
+        status.last_turn_state_wake_ms = Some(100_000);
+        assert!(
+            !status
+                .turn_state_cooldown_elapsed(100_000 + http.cooldown_ms() - 1, http.cooldown_ms())
+        );
+        assert!(
+            status.turn_state_cooldown_elapsed(100_000 + http.cooldown_ms(), http.cooldown_ms())
+        );
     }
     #[test]
     fn quiet_hours_cross_midnight_and_beijing_day_boundary() {

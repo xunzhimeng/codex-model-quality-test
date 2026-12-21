@@ -272,7 +272,7 @@ mod tests {
 
         let mut off = registry_with(false, now);
         assert!(off.quota_plan(after_grace + 1000).is_empty());
-        assert!(!off.request_wake("acct-1", after_grace + 1, true, after_grace + 1000));
+        assert!(!off.request_wake("acct-1", after_grace + 1, true, after_grace + 1000, None));
 
         let mut on = registry_with(true, now);
         // 即使刚过 reset_at 15 秒且快照已恢复可用，退避期内也不唤醒
@@ -318,7 +318,7 @@ mod tests {
         assert!(status.wake_pending);
 
         let mut on_event = registry_with(true, now);
-        assert!(!on_event.request_wake("acct-1", reset + 15_000, true, reset + 15_000));
-        assert!(on_event.request_wake("acct-1", after_grace + 1, true, after_grace + 1));
+        assert!(!on_event.request_wake("acct-1", reset + 15_000, true, reset + 15_000, None));
+        assert!(on_event.request_wake("acct-1", after_grace + 1, true, after_grace + 1, None));
     }
 }
