@@ -25,6 +25,8 @@ pub struct AccountInfo {
     pub model_access: ModelAccess,
     #[serde(rename = "outboundProxyEndpoint")]
     pub proxy_endpoint: Option<String>,
+    #[serde(default, rename = "clientProfile")]
+    pub client_profile: Option<serde_json::Map<String, Value>>,
 }
 #[derive(Deserialize, serde::Serialize)]
 pub struct GroupRef {
@@ -304,6 +306,7 @@ mod tests {
                 models: vec![],
             },
             proxy_endpoint: None,
+            client_profile: None,
         };
         assert_eq!(label(&account, &info), "主力账号");
         info.notes = None;
@@ -323,5 +326,39 @@ mod tests {
         );
         assert_eq!(parse_active_leases(br#"{"code":40401,"data":null}"#), None);
         assert_eq!(parse_active_leases(br#"not-json"#), None);
+    }
+    #[test]
+    fn client_profile_deserializes_missing_null_and_object() {
+        let base = |extra: Option<Value>| {
+            let mut obj = json!({
+                "id": "acct-1",
+                "name": "A",
+                "email": null,
+                "notes": null,
+                "enabled": true,
+                "provider": "openai",
+                "authenticationKind": "oauth",
+                "groups": [],
+                "modelAccess": { "mode": "all", "models": [] },
+                "outboundProxyEndpoint": null
+            });
+            if let Some(val) = extra {
+                obj["clientProfile"] = val;
+            }
+            serde_json::from_value::<AccountInfo>(obj).unwrap()
+        };
+        assert!(base(None).client_profile.is_none());
+        assert!(base(Some(Value::Null)).client_profile.is_none());
+        let pinned = base(Some(
+            json!({"client": "desktop", "codexVersion": "0.178.0"}),
+        ));
+        assert_eq!(
+            pinned
+                .client_profile
+                .as_ref()
+                .and_then(|m| m.get("codexVersion"))
+                .and_then(Value::as_str),
+            Some("0.178.0")
+        );
     }
 }

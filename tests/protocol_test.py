@@ -72,11 +72,14 @@ class Host:
         self.export_count=0
         self.export_data=None
         self.existence={};self.existence_checks=[]
-        self.account_http=[];self.account_http_fault=None;self.account_streams={}
+        self.account_http=[];self.account_http_headers=[];self.account_http_fault=None;self.account_streams={}
         self.upstream_user_id=None
         self.runtime_id='fixture-account'
         self.model_policy={'mode':'all','models':[]}
         self.client_profile={'originator':'Codex Desktop','codexVersion':'0.153.4','userAgent':'Codex Desktop/0.153.4 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.901.51231)'}
+        self.account_client_profile=None
+        self.pinned_preview_profile=None
+        self.profile_requests=[]
         self.profile_error=False
         self.identity_snapshots=[]
         self.usage_records=[]
@@ -220,12 +223,15 @@ class Host:
             assert not body
             op=params.get('operation')
             if op=='settings.preview_client_profile':
-                assert params=={'operation':'settings.preview_client_profile','input':['openai',None]}
+                expected_cfg = self.account_client_profile if self.account_client_profile else None
+                assert params=={'operation':'settings.preview_client_profile','input':['openai',expected_cfg]}, params
+                self.profile_requests.append(params['input'])
                 if self.profile_error:
                     result={'Err':{'kind':'unavailable','message':'fixture-profile-secret'}}
                 else:
-                    self.identity_snapshots.append(dict(self.client_profile))
-                    result={'Ok':self.client_profile}
+                    chosen = self.pinned_preview_profile if (expected_cfg is not None and self.pinned_preview_profile is not None) else self.client_profile
+                    self.identity_snapshots.append(dict(chosen))
+                    result={'Ok':chosen}
             elif op=='usage.records.list':
                 query=params['input']
                 self.usage_queries.append(query)
@@ -286,6 +292,7 @@ class Host:
                 assert headers['x-codex-turn-state']=='ticket-first' and headers['cookie']=='__oailb=route-fixture'
             else:assert 'cookie' not in headers
             self.account_http.append((document['model'],continued))
+            self.account_http_headers.append(headers)
             if self.on_stream:
                 self.on_stream()
             if self.http_responses and set(self.http_responses[0].keys()) <= {'delay'}:
@@ -317,6 +324,8 @@ class Host:
                 assert params['method']=='GET' and not body
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
                 primary={'id':'fixture-account','provider':'openai','authenticationKind':'oauth','name':self.account_name,'email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':self.account_groups,'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}
+                if self.account_client_profile is not None:
+                    primary['clientProfile']=self.account_client_profile
                 items=[primary] if self.account_exists else []
                 items.extend({**primary,**row} for row in self.extra_accounts)
                 data={'items':items, 'page':{'totalPages':1}}
@@ -2312,6 +2321,32 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.monitor_snapshot()['total_runs'],2)
         ws_rec=self.host.call('GET','history')[1]['records'][-1]
         self.assertEqual(ws_rec['metrics'].get('turn_state_wakeup'),{'transport':'websocket','distinct_sessions':10,'distinct_tokens':11})
+    def test_probe_prefers_account_pinned_client_profile(self):
+        self.host.ticket_second='ticket-first'
+        pinned={'client':'desktop','platform':'macos','versionMode':'fixed','codexVersion':'0.178.0-pinned','desktopBuild':'43000','desktopVersion':'26.1201.10000'}
+        pinned_preview={'originator':'Codex Desktop','codexVersion':'0.178.0-pinned','userAgent':'Codex Desktop/0.178.0-pinned (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1201.10000)'}
+        self.host.account_client_profile=pinned
+        self.host.pinned_preview_profile=pinned_preview
+        status,data=self.internal_probe('run-pinned-profile')
+        self.assertEqual(status,200,data)
+        self.assertEqual(data['record']['status'],'healthy',data)
+        self.assertEqual(self.host.profile_requests,[['openai',pinned]])
+        self.assertEqual(len(self.host.account_http_headers),2)
+        for hdrs in self.host.account_http_headers:
+            self.assertEqual(hdrs.get('version'),'0.178.0-pinned')
+            self.assertEqual(hdrs.get('user-agent'),pinned_preview['userAgent'])
+            self.assertEqual(hdrs.get('originator'),'Codex Desktop')
+        # 空对象 {} 回退到全局 None
+        self.host.account_client_profile={}
+        self.host.pinned_preview_profile=None
+        status2,data2=self.internal_probe('run-empty-profile')
+        self.assertEqual(status2,200,data2)
+        self.assertEqual(data2['record']['status'],'healthy',data2)
+        self.assertEqual(self.host.profile_requests[-1],['openai',None])
+        self.assertEqual(len(self.host.account_http_headers),4)
+        for hdrs in self.host.account_http_headers[2:]:
+            self.assertEqual(hdrs.get('version'),self.host.client_profile['codexVersion'])
+            self.assertEqual(hdrs.get('user-agent'),self.host.client_profile['userAgent'])
     def test_custom_bank_compare_and_swap(self):
         q={'id':'custom_sum','title':'加法','category':'数学','prompt':'17+28，只输出整数','answer':'45'}
         self.assertEqual(self.host.call('POST','questions',{'questions':[q],'expected_version':None})[0],200)

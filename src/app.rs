@@ -508,6 +508,7 @@ impl App {
                         request.client_key_id.as_deref(),
                     ),
                 allow_disabled,
+                identity.client_profile.as_ref(),
             )
             .await;
             Ok((r.status, None, r.detail, r.metrics))

@@ -165,6 +165,7 @@ struct Round {
     failure: Option<Failure>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     host: &HostClient,
     account: &AuthRuntimeAccount,
@@ -173,6 +174,7 @@ pub async fn run(
     proxy_required: bool,
     internal: bool,
     allow_disabled: bool,
+    client_profile: Option<&serde_json::Map<String, Value>>,
 ) -> ProbeResult {
     let start = Instant::now();
     let attempt_budget = timeout / MAX_ATTEMPTS;
@@ -183,7 +185,14 @@ pub async fn run(
     // 一次测试冻结身份，重试从新的首轮开始，绝不复用失败尝试的门票
     let prepared = tokio::time::timeout(
         attempt_budget,
-        prepare(host, account, proxy_required, internal, allow_disabled),
+        prepare(
+            host,
+            account,
+            proxy_required,
+            internal,
+            allow_disabled,
+            client_profile,
+        ),
     )
     .await;
     let mut final_result = match prepared {
@@ -320,6 +329,7 @@ async fn prepare<'a>(
     proxy_required: bool,
     internal: bool,
     allow_disabled: bool,
+    client_profile: Option<&serde_json::Map<String, Value>>,
 ) -> Result<
     (
         proxy_transport::Transport<'a>,
@@ -330,8 +340,9 @@ async fn prepare<'a>(
     Failure,
 > {
     eligibility_with_options(account, allow_disabled)?;
+    let requested_profile = client_profile.filter(|p| !p.is_empty()).cloned();
     let profile = host
-        .service::<PreviewClientProfile>(("openai".into(), None))
+        .service::<PreviewClientProfile>(("openai".into(), requested_profile))
         .await
         .map_err(|_| "宿主OpenAI客户端身份读取失败，未发送探针")?;
     let mut headers = identity_headers(&profile)?;
