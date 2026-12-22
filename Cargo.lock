@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "model-quality-test"
-version = "0.18.10"
+version = "0.18.11"
 dependencies = [
  "flate2",
  "gateway-plugin-sdk",

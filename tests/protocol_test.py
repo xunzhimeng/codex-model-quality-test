@@ -259,7 +259,7 @@ class Host:
             assert not body; key=params['key']; old=self.states.get(key)
             assert params['expected_version']==(old['version'] if old else None)
             self.state_metadata_sizes.append(len(dump(msg)))
-            assert len(dump(msg)) <= 60*1024
+            assert len(dump(msg)) <= (240*1024 if key=='history' else 60*1024)
             assert len(dump(params['value']))<262144
             version=(old['version']+1) if old else 1
             self.states[key]={'value':params['value'],'version':version,'schema_version':1}; result={'version':version}
@@ -908,7 +908,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.new_task('十一')[0],400)
         self.assertEqual(len(self.host.call('GET','monitor')[1]['tasks']),10)
     def test_legacy_65287_history_allows_new_probe_and_persistent_result(self):
-        self.seed_near_limit_history(65287)
+        self.seed_near_limit_history(248000)
         before=self.host.proxy.connects
         status,result=self.run_request('fixture-frame-recovery','probe')
         self.assertEqual(status,200,result);self.assertEqual(result['record']['status'],'degraded')
@@ -917,28 +917,30 @@ class Integration(unittest.TestCase):
         self.assertGreater(history['evicted'],0)
         self.assertEqual(history['records'][-1]['id'],'fixture-frame-recovery')
         self.assertNotEqual(history['records'][-1]['status'],'running')
-        self.assertLess(len(dump(history)),60*1024)
+        self.assertLess(len(dump(history)),240*1024)
         self.assertTrue(self.run_request('fixture-frame-recovery','probe')[1]['replayed'])
         self.assertEqual(self.host.proxy.connects,before+2)
     def test_completion_capacity_growth_does_not_leave_running(self):
-        self.seed_near_limit_history(64299)
+        self.seed_near_limit_history(245000)
         status,result=self.run_request('fixture-frame-completion','probe')
         self.assertEqual(status,200,result)
         history=self.host.call('GET','history')[1]
         self.assertEqual(history['records'][-1]['status'],'degraded')
         self.assertIsNotNone(history['records'][-1]['finished_at_ms'])
-        self.assertTrue(all(size<=60*1024 for size in self.host.state_metadata_sizes))
+        self.assertTrue(all(size<=240*1024 for size in self.host.state_metadata_sizes))
     def test_many_probe_results_never_cross_metadata_budget(self):
-        for i in range(60):
+        self.seed_near_limit_history(235*1024)
+        before=self.host.proxy.connects
+        for i in range(6):
             status,result=self.run_request(f'fixture-growth-{i}','probe')
             self.assertEqual(status,200,result);self.assertEqual(result['record']['status'],'degraded')
         history=self.host.call('GET','history')[1]
         self.assertGreater(history['evicted'],0)
-        self.assertEqual(len(history['records'])+history['evicted'],60)
+        self.assertEqual(len(history['records'])+history['evicted'],46)
         self.assertTrue(all(r['status']!='running' for r in history['records']))
-        self.assertEqual(self.host.proxy.connects,120)
+        self.assertEqual(self.host.proxy.connects,before+12)
     def test_unconfirmed_legacy_records_are_not_fabricated_or_replayed(self):
-        self.seed_near_limit_history(65287)
+        self.seed_near_limit_history(248000)
         history=self.host.states['history']['value']
         pending=history['records'][-1];pending['id']='fixture-old-unconfirmed';pending['status']='running'
         pending['started_at_ms']=int(time.time()*1000)-180000
@@ -953,6 +955,9 @@ class Integration(unittest.TestCase):
     def test_large_escaped_answer_records_capacity_failure_not_running(self):
         question={'id':'custom_escaped','title':'容量边界','category':'测试','prompt':'\0'*7999,'answer':'1'}
         self.assertEqual(self.host.call('POST','questions',{'questions':[question],'expected_version':None})[0],200)
+        now_ms=int(time.time()*1000)
+        running=[{'id':f'fixture-inflight-{i}','batch_id':'fixture-batch','account_id':'fixture-account','account_name':'测试账号','mode':'question','model':'fixture-model','effort':'medium','question_id':'candy','question_title':None,'prompt':'x'*42000,'expected':None,'status':'running','started_at_ms':now_ms,'finished_at_ms':None,'latency_ms':None,'answer':None,'detail':'','metrics':{}} for i in range(4)]
+        self.host.states['history']={'value':{'records':running,'evicted':0},'version':1,'schema_version':1}
         self.host.model_answer='\0'*8192
         request={'id':'fixture-large-answer','batch_id':'fixture-batch','account_id':'fixture-account','mode':'question','model':'fixture-model','effort':'medium','client_key_id':'fixture-key','question_id':question['id']}
         status,result=self.host.call('POST','run',request)

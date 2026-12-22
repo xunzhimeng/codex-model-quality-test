@@ -63,8 +63,10 @@ pub async fn get<T: DeserializeOwned + Default>(
     }
 }
 
-// 当前协议沿用业务JSON的payload前缀；沿用60KiB业务预算，避免升级时无故淘汰策略变化。
+// 其他状态沿用 60KiB 业务预算；历史记录单独放宽到 240KiB（低于 manifest maximumValueBytes=256KiB 留 16KiB 余量）与 200 条上限。
 pub const STATE_FRAME_BUDGET: usize = 60 * 1024;
+pub const HISTORY_FRAME_BUDGET: usize = 240 * 1024;
+pub const MAX_HISTORY_RECORDS: usize = 200;
 const PENDING_RESULT_RESERVE: usize = 1024;
 // 覆盖最长210秒维护入口及取消回收窗口，供历史淘汰和后台预约共同使用。
 pub(crate) const PENDING_PROTECTION_MS: u64 = 240_000;
@@ -90,11 +92,18 @@ pub async fn put(
     value: &impl Serialize,
     version: Option<u64>,
 ) -> Result<(), String> {
-    if state_metadata_bytes(key, value)? > STATE_FRAME_BUDGET {
-        return Err(
+    let budget = if key == "history" {
+        HISTORY_FRAME_BUDGET
+    } else {
+        STATE_FRAME_BUDGET
+    };
+    if state_metadata_bytes(key, value)? > budget {
+        return Err(if key == "history" {
+            "历史内容超过240KiB通信预算，未写入；历史由插件自动控制容量"
+        } else {
             "状态内容超过60KiB通信预算，未写入；请缩减题库或监控范围，历史由插件自动控制容量"
-                .into(),
-        );
+        }
+        .into());
     }
     let request = StatePutRequest {
         namespace: "quality".into(),
@@ -260,9 +269,11 @@ impl History {
                     .iter()
                     .any(|r| r.id == protected_id && r.status != "running"),
             );
-            let budget =
-                STATE_FRAME_BUDGET.saturating_sub((pending + finalizing) * PENDING_RESULT_RESERVE);
-            if self.records.len() <= 100 && state_metadata_bytes("history", self)? <= budget {
+            let budget = HISTORY_FRAME_BUDGET
+                .saturating_sub((pending + finalizing) * PENDING_RESULT_RESERVE);
+            if self.records.len() <= MAX_HISTORY_RECORDS
+                && state_metadata_bytes("history", self)? <= budget
+            {
                 return Ok(());
             }
             let index = self
@@ -359,32 +370,34 @@ mod tests {
     }
     #[test]
     fn sdk_frames_accept_reserved_put_and_get_envelopes() {
-        let value = json!({"text":"x".repeat(STATE_FRAME_BUDGET - 1024)});
-        let put = Frame::control(Message::Callback {
-            id: u64::MAX,
-            parent_id: u64::MAX,
-            method: "host.state.put".into(),
-            params: serde_json::to_value(StatePutRequest {
-                namespace: "quality".into(),
-                key: "history".into(),
-                value: value.clone(),
-                expected_version: Some(u64::MAX),
-            })
-            .unwrap(),
-        });
-        let get = Frame::control(Message::Result {
-            id: u64::MAX,
-            result: json!({"record":{"value":value,"version":u64::MAX,"schema_version":u32::MAX}}),
-        });
-        assert!(state_metadata_bytes("history", &value).unwrap() <= STATE_FRAME_BUDGET);
-        assert!(validate_frame(&put).is_ok());
-        assert!(validate_frame(&get).is_ok());
+        for budget in [STATE_FRAME_BUDGET, HISTORY_FRAME_BUDGET] {
+            let value = json!({"text":"x".repeat(budget - 1024)});
+            let put = Frame::control(Message::Callback {
+                id: u64::MAX,
+                parent_id: u64::MAX,
+                method: "host.state.put".into(),
+                params: serde_json::to_value(StatePutRequest {
+                    namespace: "quality".into(),
+                    key: "history".into(),
+                    value: value.clone(),
+                    expected_version: Some(u64::MAX),
+                })
+                .unwrap(),
+            });
+            let get = Frame::control(Message::Result {
+                id: u64::MAX,
+                result: json!({"record":{"value":value,"version":u64::MAX,"schema_version":u32::MAX}}),
+            });
+            assert!(state_metadata_bytes("history", &value).unwrap() <= budget);
+            assert!(validate_frame(&put).is_ok());
+            assert!(validate_frame(&get).is_ok());
+        }
     }
     #[test]
     fn finishing_compacts_old_history_and_protects_all_inflight_records() {
         let now = now_ms();
         let mut history = History::default();
-        for i in 0..40 {
+        for i in 0..160 {
             let mut old = record(&format!("old-{i}"), "correct", now);
             old.answer = Some("x".repeat(1500));
             history.records.push(old);
@@ -401,7 +414,7 @@ mod tests {
             let finished = history.finish(result, now + 1000).unwrap();
             assert_eq!(finished.status, "correct");
             assert!(history.records.iter().any(|r| r.id == finished.id));
-            assert!(state_metadata_bytes("history", &history).unwrap() <= STATE_FRAME_BUDGET);
+            assert!(state_metadata_bytes("history", &history).unwrap() <= HISTORY_FRAME_BUDGET);
             for remaining in i + 1..4 {
                 assert!(
                     history
@@ -420,13 +433,15 @@ mod tests {
         history
             .records
             .push(record("slow-background", "running", now - 180_000));
-        for i in 0..100 {
+        for i in 0..MAX_HISTORY_RECORDS {
             history
                 .records
                 .push(record(&format!("finished-{i}"), "correct", now));
         }
-        history.compact(now, "finished-99").unwrap();
-        assert_eq!(history.records.len(), 100);
+        history
+            .compact(now, &format!("finished-{}", MAX_HISTORY_RECORDS - 1))
+            .unwrap();
+        assert_eq!(history.records.len(), MAX_HISTORY_RECORDS);
         assert!(history.records.iter().any(|r| r.id == "slow-background"));
         assert!(!history.records.iter().any(|r| r.id == "finished-0"));
         history.records.push(record("new", "correct", now));
@@ -439,7 +454,7 @@ mod tests {
         let mut history = History::default();
         history.append(record("operation", "running", now)).unwrap();
         let mut result = record("operation", "correct", now);
-        result.answer = Some("\0".repeat(12000));
+        result.answer = Some("\0".repeat(45000));
         result.finished_at_ms = Some(now + 1);
         result.latency_ms = Some(1);
         let result = history.finish(result, now + 1).unwrap();
@@ -448,7 +463,7 @@ mod tests {
         assert_eq!(result.metrics["storage_error"], "result_too_large");
         assert_eq!(result.finished_at_ms, Some(now + 1));
         assert_eq!(history.records[0].status, "failed");
-        assert!(state_metadata_bytes("history", &history).unwrap() <= STATE_FRAME_BUDGET);
+        assert!(state_metadata_bytes("history", &history).unwrap() <= HISTORY_FRAME_BUDGET);
     }
     #[test]
     fn append_cannot_discard_current_or_active_operations() {
@@ -456,11 +471,11 @@ mod tests {
         let mut history = History::default();
         for i in 0..4 {
             let mut current = record(&i.to_string(), "running", now);
-            current.prompt = Some("x".repeat(13000));
+            current.prompt = Some("x".repeat(55000));
             history.append(current).unwrap();
         }
         let mut current = record("next", "running", now);
-        current.prompt = Some("x".repeat(13000));
+        current.prompt = Some("x".repeat(55000));
         assert!(history.append(current).is_err());
         for i in 0..4 {
             assert!(history.records.iter().any(|r| r.id == i.to_string()));
@@ -469,7 +484,7 @@ mod tests {
     #[test]
     fn retention_preserves_pending() {
         let mut history = History::default();
-        for i in 0..102 {
+        for i in 0..(MAX_HISTORY_RECORDS + 2) {
             history
                 .append(Record {
                     id: i.to_string(),
@@ -493,7 +508,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(history.records.len(), 100);
+        assert_eq!(history.records.len(), MAX_HISTORY_RECORDS);
         assert_eq!(history.records[0].id, "0");
         assert_eq!(history.evicted, 2);
     }
