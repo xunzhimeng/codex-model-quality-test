@@ -97,6 +97,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     let succeeded = event.terminal.outcome
                         == gateway_plugin_sdk::call::observation::RequestOutcome::Succeeded;
+                    app.monitor.record_request_telemetry(
+                        id,
+                        event.completed_at_ms,
+                        succeeded,
+                        &call.payload,
+                    );
                     let turn_state = succeeded
                         .then(|| monitor::TurnStateWake::from_payload(&call.payload))
                         .flatten();

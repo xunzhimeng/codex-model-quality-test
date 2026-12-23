@@ -26,8 +26,73 @@ const ACTIVE_TRAFFIC_DEFER_MS: u64 = MINUTE;
 const MAX_ACTIVE_TRAFFIC_DEFER_MS: u64 = 3 * MINUTE;
 const WS_ROTATION_MIN_DISTINCT_SESSIONS: u64 = 10;
 const WS_ROTATION_MIN_SESSION_STREAK: u64 = 5;
+const WS_ROTATION_WINDOW_MS: u64 = 60 * MINUTE;
+const WS_ROTATION_WARN_MIN_REQUESTS: u64 = 10;
+const WS_ROTATION_WARN_RATIO_PCT: u64 = 25;
+const WS_ROTATION_MAX_ACCOUNTS: usize = 512;
 const HTTP_ROTATION_WAKE_COOLDOWN_MS: u64 = 15 * MINUTE;
 const WS_ROTATION_WAKE_COOLDOWN_MS: u64 = 30 * MINUTE;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WsRotationWindow {
+    window_start_ms: u64,
+    last_seen_ms: u64,
+    total_requests: u64,
+    rotated_requests: u64,
+    max_distinct_sessions: u64,
+    max_session_streak: u64,
+    last_rotated_ms: Option<u64>,
+}
+
+impl WsRotationWindow {
+    fn rotated_ratio_pct(&self) -> f64 {
+        if self.total_requests == 0 {
+            0.0
+        } else {
+            ((self.rotated_requests as f64 * 1000.0) / self.total_requests as f64).round() / 10.0
+        }
+    }
+
+    fn warning(&self) -> bool {
+        self.total_requests >= WS_ROTATION_WARN_MIN_REQUESTS
+            && self.rotated_requests.saturating_mul(100)
+                >= self.total_requests.saturating_mul(WS_ROTATION_WARN_RATIO_PCT)
+    }
+}
+
+struct TurnStateRotationSample {
+    transport: String,
+    distinct_sessions: u64,
+    session_streak: u64,
+}
+
+impl TurnStateRotationSample {
+    fn from_payload(payload: &[u8]) -> Option<Self> {
+        if payload.is_empty() || payload.len() > 4096 {
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(payload).ok()?;
+        let check = parsed.get("turnStateCheck")?.as_object()?;
+        if check.get("status").and_then(Value::as_str) != Some("rotated") {
+            return None;
+        }
+        let transport = check.get("transport").and_then(Value::as_str)?;
+        if !matches!(transport, "http_sse" | "websocket") {
+            return None;
+        }
+        Some(Self {
+            transport: transport.to_owned(),
+            distinct_sessions: check
+                .get("distinctSessions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            session_streak: check
+                .get("sessionStreak")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        })
+    }
+}
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
@@ -658,8 +723,80 @@ pub struct Monitor {
     wake_accounts: std::sync::RwLock<Option<BTreeSet<String>>>,
     // 面向所有可接收 turnStateCheck 异常唤醒的账号（含活跃号），存跨任务最早冷却起点
     turn_state_accounts: std::sync::RwLock<Option<BTreeMap<String, Option<u64>>>>,
+    // 1 小时内存滑动窗口，记录各账号成功请求与被动 turnStateCheck 换票占比（不占用持久化 60KiB 预算）
+    ws_rotation: std::sync::RwLock<BTreeMap<String, WsRotationWindow>>,
 }
 impl Monitor {
+    pub fn record_request_telemetry(&self, id: &str, now: u64, succeeded: bool, payload: &[u8]) {
+        if !succeeded || id.is_empty() {
+            return;
+        }
+        let sample = TurnStateRotationSample::from_payload(payload);
+        let mut map = self
+            .ws_rotation
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= WS_ROTATION_MAX_ACCOUNTS && !map.contains_key(id) {
+            map.retain(|_, w| now.saturating_sub(w.last_seen_ms) < WS_ROTATION_WINDOW_MS);
+            if map.len() >= WS_ROTATION_MAX_ACCOUNTS
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, w)| w.last_seen_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let entry = map
+            .entry(id.to_owned())
+            .or_insert_with(|| WsRotationWindow {
+                window_start_ms: now,
+                last_seen_ms: now,
+                ..WsRotationWindow::default()
+            });
+        if now.saturating_sub(entry.window_start_ms) >= WS_ROTATION_WINDOW_MS {
+            *entry = WsRotationWindow {
+                window_start_ms: now,
+                last_seen_ms: now,
+                ..WsRotationWindow::default()
+            };
+        }
+        entry.last_seen_ms = now;
+        entry.total_requests = entry.total_requests.saturating_add(1);
+        if let Some(s) = sample
+            && (s.transport == "websocket" || s.transport == "http_sse")
+        {
+            entry.rotated_requests = entry.rotated_requests.saturating_add(1);
+            entry.max_distinct_sessions = entry.max_distinct_sessions.max(s.distinct_sessions);
+            entry.max_session_streak = entry.max_session_streak.max(s.session_streak);
+            entry.last_rotated_ms = Some(now);
+        }
+    }
+
+    pub fn ws_rotation_snapshot(&self, now: u64) -> BTreeMap<String, Value> {
+        let map = self.ws_rotation.read().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, w)| {
+                w.total_requests > 0 && now.saturating_sub(w.last_seen_ms) < WS_ROTATION_WINDOW_MS
+            })
+            .map(|(id, w)| {
+                (
+                    id.clone(),
+                    json!({
+                        "window_start_ms": w.window_start_ms,
+                        "last_seen_ms": w.last_seen_ms,
+                        "total_requests": w.total_requests,
+                        "rotated_requests": w.rotated_requests,
+                        "rotated_ratio_pct": w.rotated_ratio_pct(),
+                        "max_distinct_sessions": w.max_distinct_sessions,
+                        "max_session_streak": w.max_session_streak,
+                        "last_rotated_ms": w.last_rotated_ms,
+                        "warning": w.warning(),
+                    }),
+                )
+            })
+            .collect()
+    }
     fn index_waiting(&self, registry: &Registry) {
         let mut ids = BTreeSet::new();
         let mut tsc_ids: BTreeMap<String, Option<u64>> = BTreeMap::new();
@@ -889,8 +1026,9 @@ impl Monitor {
             .collect();
         let total: u64 = tasks.iter().filter_map(|t| t["total_runs"].as_u64()).sum();
         let today: u64 = tasks.iter().filter_map(|t| t["daily_runs"].as_u64()).sum();
+        let ws_rotation_telemetry = self.ws_rotation_snapshot(now);
         Ok(
-            json!({"tasks":tasks,"version":version,"control_revision":registry.control_revision,"defaults":Settings::default(),"total_runs":total,"daily_runs":today,"timezone":"Asia/Shanghai","now_ms":now}),
+            json!({"tasks":tasks,"version":version,"control_revision":registry.control_revision,"defaults":Settings::default(),"total_runs":total,"daily_runs":today,"timezone":"Asia/Shanghai","now_ms":now,"ws_rotation_telemetry":ws_rotation_telemetry}),
         )
     }
     pub async fn save(&self, host: &HostClient, mut request: Save) -> Result<Value, String> {
@@ -1918,6 +2056,46 @@ mod tests {
         assert!(
             status.turn_state_cooldown_elapsed(100_000 + http.cooldown_ms(), http.cooldown_ms())
         );
+    }
+    #[test]
+    fn ws_rotation_telemetry_tracks_ratio_warning_and_window_reset() {
+        let monitor = Monitor::default();
+        let base = 1_000_000_u64;
+        let rot_payload = br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":2,"distinctTokens":2,"sessionStreak":2}}"#;
+        // Normal ~10% rotation (1 rotated out of 10) -> no warning
+        for i in 0..9 {
+            monitor.record_request_telemetry("acct_ok", base + i * 1000, true, b"");
+        }
+        monitor.record_request_telemetry("acct_ok", base + 9_000, true, rot_payload);
+        // Elevated 30% rotation (3 rotated out of 10) -> triggers early warning even below wake threshold
+        for i in 0..7 {
+            monitor.record_request_telemetry("acct_warn", base + i * 1000, true, b"");
+        }
+        for i in 7..10 {
+            monitor.record_request_telemetry("acct_warn", base + i * 1000, true, rot_payload);
+        }
+        // Failed requests are ignored
+        monitor.record_request_telemetry("acct_ok", base + 11_000, false, rot_payload);
+
+        let snap = monitor.ws_rotation_snapshot(base + 15_000);
+        assert_eq!(snap["acct_ok"]["total_requests"], 10);
+        assert_eq!(snap["acct_ok"]["rotated_requests"], 1);
+        assert_eq!(snap["acct_ok"]["rotated_ratio_pct"], 10.0);
+        assert_eq!(snap["acct_ok"]["warning"], false);
+        assert_eq!(snap["acct_warn"]["total_requests"], 10);
+        assert_eq!(snap["acct_warn"]["rotated_requests"], 3);
+        assert_eq!(snap["acct_warn"]["rotated_ratio_pct"], 30.0);
+        assert_eq!(snap["acct_warn"]["warning"], true);
+        assert_eq!(snap["acct_warn"]["max_session_streak"], 2);
+
+        // After 1 hour window expires, stale accounts are pruned and new traffic starts fresh
+        assert!(monitor.ws_rotation_snapshot(base + WS_ROTATION_WINDOW_MS + 20_000).is_empty());
+        let later = base + WS_ROTATION_WINDOW_MS + 30_000;
+        monitor.record_request_telemetry("acct_warn", later, true, b"");
+        let fresh = monitor.ws_rotation_snapshot(later + 1000);
+        assert_eq!(fresh["acct_warn"]["total_requests"], 1);
+        assert_eq!(fresh["acct_warn"]["rotated_requests"], 0);
+        assert_eq!(fresh["acct_warn"]["warning"], false);
     }
     #[test]
     fn quiet_hours_cross_midnight_and_beijing_day_boundary() {
