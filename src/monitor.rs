@@ -25,16 +25,19 @@ const IDLE_WAKE_DELAY_MAX_MS: u64 = 10 * MINUTE;
 const ACTIVE_TRAFFIC_DEFER_MS: u64 = MINUTE;
 const MAX_ACTIVE_TRAFFIC_DEFER_MS: u64 = 3 * MINUTE;
 const WS_ROTATION_MIN_DISTINCT_SESSIONS: u64 = 10;
-const WS_ROTATION_MIN_SESSION_STREAK: u64 = 5;
+const WS_ROTATION_MIN_SESSION_STREAK: u64 = 8;
+const WS_ROTATION_WAKE_MIN_REQUESTS: u64 = 20;
+const WS_ROTATION_WAKE_MIN_RATIO_PCT: u64 = 20;
 const WS_ROTATION_WINDOW_MS: u64 = 60 * MINUTE;
-const WS_ROTATION_WARN_MIN_REQUESTS: u64 = 10;
+const WS_ROTATION_WARN_MIN_REQUESTS: u64 = 20;
 const WS_ROTATION_WARN_RATIO_PCT: u64 = 25;
+const WS_ROTATION_WARN_MIN_SESSIONS: u64 = 2;
 const WS_ROTATION_MAX_ACCOUNTS: usize = 512;
 const HTTP_ROTATION_WAKE_COOLDOWN_MS: u64 = 15 * MINUTE;
 const WS_ROTATION_WAKE_COOLDOWN_MS: u64 = 30 * MINUTE;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct WsRotationWindow {
+pub struct WsRotationWindow {
     window_start_ms: u64,
     last_seen_ms: u64,
     total_requests: u64,
@@ -55,8 +58,21 @@ impl WsRotationWindow {
 
     fn warning(&self) -> bool {
         self.total_requests >= WS_ROTATION_WARN_MIN_REQUESTS
+            && self.max_distinct_sessions >= WS_ROTATION_WARN_MIN_SESSIONS
             && self.rotated_requests.saturating_mul(100)
                 >= self.total_requests.saturating_mul(WS_ROTATION_WARN_RATIO_PCT)
+    }
+
+    fn wake_ratio_exceeded(&self) -> bool {
+        if self.total_requests >= WS_ROTATION_WAKE_MIN_REQUESTS {
+            self.rotated_requests.saturating_mul(100)
+                >= self.total_requests.saturating_mul(WS_ROTATION_WAKE_MIN_RATIO_PCT)
+        } else {
+            // 低流量新号快速通道：样本 >=8 且几乎全部都在换票（>=80%）才允许单会话连换直接唤醒
+            self.total_requests >= WS_ROTATION_MIN_SESSION_STREAK
+                && self.rotated_requests.saturating_mul(100)
+                    >= self.total_requests.saturating_mul(80)
+        }
     }
 }
 
@@ -110,6 +126,13 @@ pub struct TurnStateWake {
 impl TurnStateWake {
     /// 解析宿主 `observer.observe` 附带的安全摘要载荷；旧宿主发空载荷时直接返回 None。
     pub fn from_payload(payload: &[u8]) -> Option<Self> {
+        Self::from_payload_with_window(payload, None)
+    }
+
+    pub fn from_payload_with_window(
+        payload: &[u8],
+        window: Option<&WsRotationWindow>,
+    ) -> Option<Self> {
         if payload.is_empty() || payload.len() > 4096 {
             return None;
         }
@@ -132,7 +155,8 @@ impl TurnStateWake {
             "http_sse" => distinct_sessions >= 1,
             "websocket" => {
                 distinct_sessions >= WS_ROTATION_MIN_DISTINCT_SESSIONS
-                    || session_streak >= WS_ROTATION_MIN_SESSION_STREAK
+                    || (session_streak >= WS_ROTATION_MIN_SESSION_STREAK
+                        && window.is_none_or(WsRotationWindow::wake_ratio_exceeded))
             }
             _ => false,
         };
@@ -727,9 +751,15 @@ pub struct Monitor {
     ws_rotation: std::sync::RwLock<BTreeMap<String, WsRotationWindow>>,
 }
 impl Monitor {
-    pub fn record_request_telemetry(&self, id: &str, now: u64, succeeded: bool, payload: &[u8]) {
+    pub fn record_request_telemetry(
+        &self,
+        id: &str,
+        now: u64,
+        succeeded: bool,
+        payload: &[u8],
+    ) -> Option<WsRotationWindow> {
         if !succeeded || id.is_empty() {
-            return;
+            return None;
         }
         let sample = TurnStateRotationSample::from_payload(payload);
         let mut map = self
@@ -771,6 +801,7 @@ impl Monitor {
             entry.max_session_streak = entry.max_session_streak.max(s.session_streak);
             entry.last_rotated_ms = Some(now);
         }
+        Some(entry.clone())
     }
 
     pub fn ws_rotation_snapshot(&self, now: u64) -> BTreeMap<String, Value> {
@@ -2022,19 +2053,49 @@ mod tests {
         assert_eq!(ws.cooldown_ms(), WS_ROTATION_WAKE_COOLDOWN_MS);
         assert_eq!(ws.distinct_tokens, 11);
         assert_eq!(ws.session_streak, 0);
-        // 单会话连续 rotated：4 次不触发，5 次触发（旧载荷无 sessionStreak 默认 0）
+        // 单会话连续 rotated：7 次不触发，8 次触发（无窗口时兼容）
         assert!(
             TurnStateWake::from_payload(
-                br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":4}}"#
+                br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":7}}"#
             )
             .is_none()
         );
         let streak = TurnStateWake::from_payload(
-            br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":5}}"#,
+            br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":8}}"#,
         )
-        .expect("ws sessionStreak >=5 should wake");
-        assert_eq!(streak.session_streak, 5);
+        .expect("ws sessionStreak >=8 should wake without window");
+        assert_eq!(streak.session_streak, 8);
         assert_eq!(streak.cooldown_ms(), WS_ROTATION_WAKE_COOLDOWN_MS);
+        // 带窗口占比门控：单会话连换 41 次但整体换票占比仅 8.5%（76/894）-> 不误唤醒
+        let low_ratio_window = WsRotationWindow {
+            total_requests: 894,
+            rotated_requests: 76,
+            max_distinct_sessions: 4,
+            max_session_streak: 41,
+            ..WsRotationWindow::default()
+        };
+        assert!(
+            TurnStateWake::from_payload_with_window(
+                br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":4,"distinctTokens":4,"sessionStreak":41}}"#,
+                Some(&low_ratio_window),
+            )
+            .is_none()
+        );
+        // 换票占比 >=20%（6/25 = 24%）且连换 >=8 -> 正常唤醒
+        let high_ratio_window = WsRotationWindow {
+            total_requests: 25,
+            rotated_requests: 6,
+            max_distinct_sessions: 2,
+            max_session_streak: 8,
+            ..WsRotationWindow::default()
+        };
+        assert!(
+            TurnStateWake::from_payload_with_window(
+                br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":2,"distinctTokens":2,"sessionStreak":8}}"#,
+                Some(&high_ratio_window),
+            )
+            .is_some()
+        );
         // 旧持久状态反序列化兼容（缺 session_streak 默认 0 且 0 不序列化）
         let legacy: TurnStateWake = serde_json::from_str(
             r#"{"transport":"websocket","distinct_sessions":10,"distinct_tokens":11}"#,
@@ -2062,35 +2123,46 @@ mod tests {
         let monitor = Monitor::default();
         let base = 1_000_000_u64;
         let rot_payload = br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":2,"distinctTokens":2,"sessionStreak":2}}"#;
-        // Normal ~10% rotation (1 rotated out of 10) -> no warning
-        for i in 0..9 {
+        let single_sess_payload = br#"{"turnStateCheck":{"status":"rotated","transport":"websocket","distinctSessions":1,"distinctTokens":1,"sessionStreak":6}}"#;
+        // Normal ~10% rotation (2 rotated out of 20) -> no warning
+        for i in 0..18 {
             monitor.record_request_telemetry("acct_ok", base + i * 1000, true, b"");
         }
-        monitor.record_request_telemetry("acct_ok", base + 9_000, true, rot_payload);
-        // Elevated 30% rotation (3 rotated out of 10) -> triggers early warning even below wake threshold
-        for i in 0..7 {
+        for i in 18..20 {
+            monitor.record_request_telemetry("acct_ok", base + i * 1000, true, rot_payload);
+        }
+        // Single-session 30% rotation (6/20 but distinctSessions=1) -> no warning
+        for i in 0..14 {
+            monitor.record_request_telemetry("acct_single", base + i * 1000, true, b"");
+        }
+        for i in 14..20 {
+            monitor.record_request_telemetry("acct_single", base + i * 1000, true, single_sess_payload);
+        }
+        // Elevated 30% rotation across >=2 sessions (6 rotated out of 20) -> triggers warning
+        for i in 0..14 {
             monitor.record_request_telemetry("acct_warn", base + i * 1000, true, b"");
         }
-        for i in 7..10 {
+        for i in 14..20 {
             monitor.record_request_telemetry("acct_warn", base + i * 1000, true, rot_payload);
         }
         // Failed requests are ignored
-        monitor.record_request_telemetry("acct_ok", base + 11_000, false, rot_payload);
+        monitor.record_request_telemetry("acct_ok", base + 21_000, false, rot_payload);
 
-        let snap = monitor.ws_rotation_snapshot(base + 15_000);
-        assert_eq!(snap["acct_ok"]["total_requests"], 10);
-        assert_eq!(snap["acct_ok"]["rotated_requests"], 1);
+        let snap = monitor.ws_rotation_snapshot(base + 25_000);
+        assert_eq!(snap["acct_ok"]["total_requests"], 20);
+        assert_eq!(snap["acct_ok"]["rotated_requests"], 2);
         assert_eq!(snap["acct_ok"]["rotated_ratio_pct"], 10.0);
         assert_eq!(snap["acct_ok"]["warning"], false);
-        assert_eq!(snap["acct_warn"]["total_requests"], 10);
-        assert_eq!(snap["acct_warn"]["rotated_requests"], 3);
+        assert_eq!(snap["acct_single"]["warning"], false);
+        assert_eq!(snap["acct_warn"]["total_requests"], 20);
+        assert_eq!(snap["acct_warn"]["rotated_requests"], 6);
         assert_eq!(snap["acct_warn"]["rotated_ratio_pct"], 30.0);
         assert_eq!(snap["acct_warn"]["warning"], true);
         assert_eq!(snap["acct_warn"]["max_session_streak"], 2);
 
         // After 1 hour window expires, stale accounts are pruned and new traffic starts fresh
-        assert!(monitor.ws_rotation_snapshot(base + WS_ROTATION_WINDOW_MS + 20_000).is_empty());
-        let later = base + WS_ROTATION_WINDOW_MS + 30_000;
+        assert!(monitor.ws_rotation_snapshot(base + WS_ROTATION_WINDOW_MS + 30_000).is_empty());
+        let later = base + WS_ROTATION_WINDOW_MS + 40_000;
         monitor.record_request_telemetry("acct_warn", later, true, b"");
         let fresh = monitor.ws_rotation_snapshot(later + 1000);
         assert_eq!(fresh["acct_warn"]["total_requests"], 1);
