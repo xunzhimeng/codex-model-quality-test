@@ -65,58 +65,78 @@ struct Envelope<T> {
     data: T,
 }
 
+const HOST_ADMIN_TIMEOUT_MS: u64 = 12_000;
+const HOST_ADMIN_GET_RETRY_DELAY_MS: u64 = 300;
+
+fn should_retry_admin_status(status: u16, is_read_only: bool) -> bool {
+    is_read_only && status == 408
+}
+
 // 受管内部HTTP采用宿主插件身份，不保存或转发用户的管理认证头。
 async fn admin_response(
     host: &HostClient,
     uri: String,
     body: Option<Value>,
 ) -> Result<(u16, Vec<u8>), String> {
-    let request = HttpRequest {
-        settings: Value::Null,
-        method: if body.is_some() { "POST" } else { "GET" }.into(),
-        uri,
-        version: Version::Http11,
-        timeout_ms: Some(4000),
-        headers: vec![MiddlewareHeader {
-            name: "content-type".into(),
-            value: b"application/json".to_vec(),
-        }],
-        body: match body {
-            Some(value) => {
-                HttpBody::from_bytes(serde_json::to_vec(&value).map_err(|_| "账号请求编码失败")?)
-            }
-            None => HttpBody::empty(),
-        },
+    let is_read_only = body.is_none();
+    let max_attempts = if is_read_only { 2 } else { 1 };
+    let encoded_body = match body {
+        Some(value) => Some(serde_json::to_vec(&value).map_err(|_| "账号请求编码失败")?),
+        None => None,
     };
-    let mut response = host
-        .dispatch_http(request)
-        .await
-        .map_err(|_| "宿主账号接口调用未确认")?;
-    let result = async {
-        if !matches!(response.status, 200 | 404) {
-            return Err(format!("宿主账号接口返回HTTP {}", response.status));
-        }
-        let mut bytes = Vec::new();
-        while let Some(frame) = response
-            .body
-            .read()
+
+    for attempt in 0..max_attempts {
+        let request = HttpRequest {
+            settings: Value::Null,
+            method: if encoded_body.is_some() { "POST" } else { "GET" }.into(),
+            uri: uri.clone(),
+            version: Version::Http11,
+            timeout_ms: Some(HOST_ADMIN_TIMEOUT_MS),
+            headers: vec![MiddlewareHeader {
+                name: "content-type".into(),
+                value: b"application/json".to_vec(),
+            }],
+            body: match &encoded_body {
+                Some(bytes) => HttpBody::from_bytes(bytes.clone()),
+                None => HttpBody::empty(),
+            },
+        };
+        let mut response = host
+            .dispatch_http(request)
             .await
-            .map_err(|_| "宿主账号接口正文未完整读取")?
-        {
-            if let HttpFrame::Data(data) = frame {
-                if bytes.len() + data.len() > 2 * 1024 * 1024 {
-                    return Err("宿主账号响应超限".into());
-                }
-                bytes.extend(data);
-            }
+            .map_err(|_| "宿主账号接口调用未确认")?;
+        if should_retry_admin_status(response.status, is_read_only) && attempt + 1 < max_attempts {
+            let _ = response.body.close().await;
+            tokio::time::sleep(Duration::from_millis(HOST_ADMIN_GET_RETRY_DELAY_MS)).await;
+            continue;
         }
-        Ok((response.status, bytes))
+        let result = async {
+            if !matches!(response.status, 200 | 404) {
+                return Err(format!("宿主账号接口返回HTTP {}", response.status));
+            }
+            let mut bytes = Vec::new();
+            while let Some(frame) = response
+                .body
+                .read()
+                .await
+                .map_err(|_| "宿主账号接口正文未完整读取")?
+            {
+                if let HttpFrame::Data(data) = frame {
+                    if bytes.len() + data.len() > 2 * 1024 * 1024 {
+                        return Err("宿主账号响应超限".into());
+                    }
+                    bytes.extend(data);
+                }
+            }
+            Ok((response.status, bytes))
+        }
+        .await;
+        if result.is_err() {
+            let _ = response.body.close().await;
+        }
+        return result;
     }
-    .await;
-    if result.is_err() {
-        let _ = response.body.close().await;
-    }
-    result
+    Err("宿主账号接口调用未确认".into())
 }
 
 pub async fn admin<T: DeserializeOwned>(
@@ -360,5 +380,13 @@ mod tests {
                 .and_then(Value::as_str),
             Some("0.178.0")
         );
+    }
+    #[test]
+    fn host_admin_timeout_and_retry_policy() {
+        assert!(HOST_ADMIN_TIMEOUT_MS >= 10_000);
+        assert!(should_retry_admin_status(408, true));
+        assert!(!should_retry_admin_status(408, false));
+        assert!(!should_retry_admin_status(404, true));
+        assert!(!should_retry_admin_status(500, true));
     }
 }

@@ -1555,7 +1555,7 @@ impl Monitor {
                 // 整轮只读取一次目录，不在请求期间占用状态锁
                 let Some((revision, result)) = directory.take() else {
                     drop(_guard);
-                    let result = tokio::time::timeout(Duration::from_secs(8), accounts::list(host))
+                    let result = tokio::time::timeout(Duration::from_secs(15), accounts::list(host))
                         .await
                         .unwrap_or_else(|_| Err("账号目录读取超时".into()));
                     directory = Some((registry.control_revision, result));
