@@ -52,6 +52,13 @@ function changeMode(next: 'probe' | 'question') {
   reconcileSelection()
   void loadModels()
 }
+const hasSiwcAccounts = computed(() => catalog.value.accounts.some(a => a.provider === 'openai' && a.authentication_kind === 'siwc'))
+const selectedSiwcIds = computed(() => selectedAccounts.value.filter(id => directory.value.get(id)?.authentication_kind === 'siwc'))
+const selectedHasSiwc = computed(() => selectedSiwcIds.value.length > 0)
+function switchToProbeWithoutSiwc() {
+  selectedAccounts.value = selectedAccounts.value.filter(id => directory.value.get(id)?.authentication_kind !== 'siwc')
+  changeMode('probe')
+}
 const running = ref(false), stopping = ref(false), completed = ref(0), total = ref(0), batchId = ref('')
 const current = ref<TestRecord | null>(null), dialog = ref<HTMLDialogElement | null>(null)
 const customJson = ref(''), savedJson = ref(''), bankSaving = ref(false), bankVersion = ref<number | null>(null)
@@ -348,7 +355,7 @@ onMounted(reload)
       :hidden-ids="hiddenIds" :changing-id="changingId" :actions-disabled="!!historyError || !!hiddenError"
       @hide="changeVisibility($event, true)" @manage-hidden="manageHidden" @clear="openHistoryDelete"
       @detail="showDetail" @probe="prepareProbe" @monitor="navigate('monitor')" />
-    <MonitorPanel v-else-if="tab === 'monitor'" :accounts="catalog.accounts" :keys="catalog.keys" :catalog-loading="loading" @refresh="reload" @detail="showDetail" />
+    <MonitorPanel v-else-if="tab === 'monitor'" :accounts="catalog.accounts" :keys="catalog.keys" :questions="catalog.questions" :catalog-loading="loading" @refresh="reload" @detail="showDetail" />
     <section v-else-if="tab === 'bank'" class="panel">
       <div class="section-head">
         <strong>自定义题库</strong>
@@ -363,16 +370,24 @@ onMounted(reload)
     <section v-else-if="tab === 'new'" class="panel">
       <div class="section-head">
         <nav class="segments" aria-label="测试类型">
-          <button :class="{ active: mode === 'probe' }" :aria-pressed="mode === 'probe'" :disabled="running" @click="changeMode('probe')">探针测试</button>
-          <button :class="{ active: mode === 'question' }" :aria-pressed="mode === 'question'" :disabled="running" @click="changeMode('question')">题目测试</button>
+          <button :class="{ active: mode === 'probe' }" :aria-pressed="mode === 'probe'" :disabled="running || (mode === 'question' && selectedHasSiwc)" :title="mode === 'question' && selectedHasSiwc ? '已选 SIWC 账号不支持门票探针（仅支持 OpenAI OAuth），取消选择 SIWC 后可切换' : undefined" @click="changeMode('probe')">探针测试（仅 OAuth）</button>
+          <button :class="{ active: mode === 'question' }" :aria-pressed="mode === 'question'" :disabled="running" @click="changeMode('question')">题目测试（支持 OAuth / SIWC）</button>
         </nav>
         <details><summary>测试说明</summary>
           <div class="help">
-            <template v-if="mode === 'probe'">仅适用于 OpenAI OAuth，令牌须在宿主刷新<br>首轮门票加路由 Cookie 续接，返回不同门票标记为疑似降级，不代表官方质量判定<br>仅重试临时故障，含初次最多3次，总计最多90秒，每次最多30秒<br>探针模型使用实际上游名称，绑定 Key 时按 Key 限定账号和模型范围</template>
-            <template v-else>严格比较标准答案，仅忽略首尾空白和包裹整个答案的 Markdown 标记<br>调用失败不计为答错，单次答错不等于账号降级<br>题目测试通过宿主Key权限、租约与计费链，不自动重试</template>
+            <template v-if="mode === 'probe'">仅适用于 OpenAI OAuth，令牌须在宿主刷新；SIWC 账号走官方 Responses API，无 Codex turn-state 门票，请使用题目测试<br>首轮门票加路由 Cookie 续接，返回不同门票标记为疑似降级，不代表官方质量判定<br>仅重试临时故障，含初次最多3次，总计最多90秒，每次最多30秒<br>探针模型使用实际上游名称，绑定 Key 时按 Key 限定账号和模型范围</template>
+            <template v-else>支持 OpenAI OAuth 与 SIWC 等账号通过宿主 /v1/responses 执行推理质量检测<br>严格比较标准答案，仅忽略首尾空白和包裹整个答案的 Markdown 标记<br>调用失败不计为答错，单次答错不等于账号降级<br>题目测试通过宿主Key权限、租约与计费链，不自动重试</template>
             <br>不同账号可并行，同账号串行，关闭页面后停止发送后续任务
           </div>
         </details>
+      </div>
+      <div v-if="mode === 'probe' && hasSiwcAccounts" class="alert siwc-hint" role="note">
+        <span>门票探针仅支持 OpenAI OAuth 账号；SIWC 账号走官方 Responses API（无 Codex 门票），请使用题目测试。</span>
+        <button type="button" class="text-button" :disabled="running" @click="changeMode('question')">切到题目测试</button>
+      </div>
+      <div v-else-if="mode === 'question' && selectedHasSiwc" class="alert siwc-hint" role="note">
+        <span>已选 {{ selectedSiwcIds.length }} 个 SIWC 账号：支持题目测试，不支持门票探针（仅 Codex OAuth）。</span>
+        <button type="button" class="text-button" :disabled="running" @click="switchToProbeWithoutSiwc">取消 SIWC 并切换探针</button>
       </div>
       <fieldset :disabled="running || loading">
         <div class="form-grid run-settings">
@@ -450,7 +465,7 @@ onMounted(reload)
           <AccountIdentity :account="directory.get(r.account_id)" :fallback="r.account_name || r.account_id" />
           <small v-if="!directory.has(r.account_id)" class="muted">ID：{{ r.account_id }}</small>
         </div>
-        <div><span class="record-title">{{ r.question_title || (r.metrics.source === 'scheduled' ? '定时探针' : '门票探针') }}</span><small>{{ r.model }}{{ r.mode === 'question' ? ` · ${r.effort}` : '' }}</small></div>
+        <div><span class="record-title">{{ r.question_title ? (r.metrics.source === 'scheduled' ? `定时巡检 · ${r.question_title}` : r.question_title) : (r.metrics.source === 'scheduled' ? '定时探针' : '门票探针') }}</span><small>{{ r.model }}{{ r.mode === 'question' ? ` · ${r.effort}` : '' }}</small></div>
         <div><span class="badge" :class="resultView(r).className">{{ resultView(r).label }}</span><small v-if="resultView(r).attempts">{{ resultView(r).attempts }}</small></div>
         <div class="muted record-time">{{ time(r.started_at_ms) }}<small>{{ seconds(r.latency_ms) }}</small></div>
         <div class="record-actions">

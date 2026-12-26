@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { request, type Account, type AccountGroup, type Key, type TestRecord } from './api'
+import { request, type Account, type AccountGroup, type Key, type Question, type TestRecord } from './api'
 import { isQuotaFailure, resultView } from './result'
 import { availableKey, defaultKey, internalChannel, useModels } from './models'
 import { dashboardAccount, groupMembers, groupsFor, inGroup, isDashboardGroup, matchesAccount, otherMembers } from './directory'
@@ -9,17 +9,38 @@ import GroupTags from './GroupTags.vue'
 import { showDialog } from './dialog'
 import AccountIdentity from './AccountIdentity.vue'
 import AccountPicker from './AccountPicker.vue'
-interface Settings { scheduled: boolean; auto_disable: boolean; interval_minutes: number; model: string; client_key_id: string | null; account_ids: string[]; group_ids?: string[]; excluded_account_ids?: string[]; daily_max: number; quiet_hours: { start: string; end: string } | null; degradation_policy: 'confirm' | 'immediate'; confirmation_delay_seconds: number; idle_backoff: boolean }
+type MonitorMode = 'probe' | 'question'
+interface Settings {
+  scheduled: boolean; auto_disable: boolean; interval_minutes: number; model: string; client_key_id: string | null
+  account_ids: string[]; group_ids?: string[]; excluded_account_ids?: string[]; daily_max: number
+  quiet_hours: { start: string; end: string } | null; degradation_policy: 'confirm' | 'immediate'
+  confirmation_delay_seconds: number; idle_backoff: boolean
+  mode?: MonitorMode; question_id?: string | null; effort?: string | null
+  quota_recheck?: boolean; allow_busy_probe?: boolean
+}
+interface DraftSettings {
+  scheduled: boolean; auto_disable: boolean; interval_minutes: number; model: string; client_key_id: string | null
+  account_ids: string[]; group_ids: string[]; excluded_account_ids: string[]; daily_max: number
+  quiet_hours: { start: string; end: string } | null; degradation_policy: 'confirm' | 'immediate'
+  confirmation_delay_seconds: number; idle_backoff: boolean
+  mode: MonitorMode; question_id: string | null; effort: string
+  quota_recheck?: boolean; allow_busy_probe?: boolean
+}
 interface Status { next_due_ms: number; streak: number; last_status: string; last_checked_ms: number | null; action: string; action_detail: string; paused: boolean; total_runs: number; daily_runs: number; confirm_due_ms: number | null; idle_deferred_since_ms?: number | null; idle_backoff_level?: number; quota_wait?: { since_ms: number } | null; last_result?: TestRecord | null }
 interface State { probe_version: number; generation: string; settings: Settings; accounts: Record<string, Status>; last_tick_ms: number | null; last_error: string | null; group_error?: string | null; paused: boolean; control_revision: number }
 interface Task { id: string; name: string; state: State; availability: Record<string, { status: string; next_allowed_ms: number | null }>; total_runs: number; daily_runs: number }
 interface Snapshot { tasks: Task[]; defaults: Settings; total_runs: number; daily_runs: number; timezone: string; now_ms: number; control_revision: number }
-const props = defineProps<{ accounts: Account[]; keys: Key[]; catalogLoading: boolean }>()
+const props = withDefaults(defineProps<{ accounts: Account[]; keys: Key[]; questions?: Question[]; catalogLoading: boolean }>(), { questions: () => [] })
 const snapshot = ref<Snapshot | null>(null), busy = ref(false), error = ref(''), notice = ref('')
 const dialog = ref<HTMLDialogElement | null>(null), refreshButton = ref<HTMLButtonElement | null>(null), editorOpen = ref(false), editingId = ref<string | null>(null), editGeneration = ref<string | null>(null)
 const deleteDialog = ref<HTMLDialogElement | null>(null), deleteOpen = ref(false), deletingTask = ref<Task | null>(null), deleteError = ref('')
 const emit = defineEmits<{ detail: [record: TestRecord]; refresh: [] }>()
-const settings = ref<Required<Settings> | null>(null), taskName = ref(''), editorError = ref('')
+const settings = ref<DraftSettings | null>(null), taskName = ref(''), editorError = ref('')
+const effortLabels: Record<string, string> = { default: '默认', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' }
+const questionTitles = computed(() => new Map(props.questions.map(q => [q.id, q.title])))
+function taskMode(value?: { mode?: MonitorMode }): MonitorMode { return value?.mode === 'question' ? 'question' : 'probe' }
+function questionLabel(id?: string | null) { return id ? (questionTitles.value.get(id) || id) : '未选题目' }
+function effortLabel(value?: string | null) { return effortLabels[value || 'default'] || value || '默认' }
 const byGroup = ref(false), groups = ref<AccountGroup[] | null>(null), groupLoadError = ref('')
 const groupSearch = ref(''), memberSearch = ref('')
 const groupModeButton = ref<HTMLButtonElement | null>(null)
@@ -116,12 +137,57 @@ const visibleTasks = computed(() => {
 const editedTask = computed(() => snapshot.value?.tasks.find(task => task.id === editingId.value))
 const staleEditor = computed(() => editingId.value !== null && (!editedTask.value || editedTask.value.state.generation !== editGeneration.value))
 // 同步结果只用于展示，编辑和快捷启停都不能把它写回成固定账号
-function copySettings(value: Settings, dynamic = !!value.group_ids?.length): Required<Settings> {
+function copySettings(value: Settings, dynamic = !!value.group_ids?.length): DraftSettings {
+  const mode = taskMode(value)
   return {
-    ...value, idle_backoff: Boolean(value.idle_backoff), quiet_hours: value.quiet_hours ? { ...value.quiet_hours } : null,
+    ...value,
+    mode,
+    question_id: mode === 'question' ? (value.question_id ?? null) : null,
+    effort: mode === 'question' ? (value.effort || 'medium') : 'default',
+    auto_disable: mode === 'question' ? false : Boolean(value.auto_disable),
+    quota_recheck: mode === 'question' ? false : value.quota_recheck,
+    allow_busy_probe: mode === 'question' ? false : value.allow_busy_probe,
+    idle_backoff: Boolean(value.idle_backoff),
+    quiet_hours: value.quiet_hours ? { ...value.quiet_hours } : null,
     account_ids: dynamic ? [] : [...value.account_ids],
     group_ids: dynamic ? [...value.group_ids || []] : [],
     excluded_account_ids: dynamic ? [...value.excluded_account_ids || []] : [],
+  }
+}
+function payloadSettings(value: Settings, dynamic: boolean): Settings {
+  const copy = copySettings(value, dynamic)
+  if (copy.mode === 'probe') {
+    const { question_id: _q, effort: _e, ...rest } = copy
+    return rest
+  }
+  return copy
+}
+function selectMonitorMode(next: MonitorMode) {
+  const value = settings.value
+  if (!value || value.mode === next) return
+  value.mode = next
+  editorError.value = ''
+  if (next === 'question') {
+    value.auto_disable = false
+    value.quota_recheck = false
+    value.allow_busy_probe = false
+    if (!value.question_id) value.question_id = props.questions[0]?.id ?? null
+    if (!value.effort || value.effort === 'default') value.effort = 'medium'
+    if (value.client_key_id === null) {
+      value.client_key_id = defaultKey(props.keys) ?? props.keys.find(k => k.enabled)?.id ?? ''
+      void loadModels()
+    }
+  } else {
+    value.question_id = null
+    value.effort = 'default'
+    if (value.client_key_id === '') {
+      value.client_key_id = defaultKey(props.keys)
+      void loadModels()
+    }
+    value.account_ids = value.account_ids.filter(id => {
+      const account = accountsById.value.get(id)
+      return !account || account.authentication_kind !== 'siwc'
+    })
   }
 }
 function retryGroups() {
@@ -155,9 +221,13 @@ const groupOptions = computed(() => {
 })
 const members = computed(() => {
   const active = activeGroups.value
+  const isQuestion = settings.value?.mode === 'question'
   const ids = new Set<string>()
   for (const account of accountsById.value.values()) {
-    if (account.enabled && account.provider === 'openai' && account.authentication_kind === 'oauth'
+    const allowedKind = isQuestion
+      ? (account.authentication_kind === 'oauth' || account.authentication_kind === 'siwc')
+      : account.authentication_kind === 'oauth'
+    if (account.enabled && account.provider === 'openai' && allowedKind
       && account.groups.some(g => g.enabled && active.has(g.id))) ids.add(account.id)
   }
   return ids
@@ -293,11 +363,20 @@ async function save() {
   if (groupBlocked.value) return
   if (!byGroup.value && value.account_ids.length > limit) { editorError.value = `每个任务最多选择${limit}个账号`; return }
   if (modelsLoading.value) { editorError.value = '模型目录正在加载，请稍后保存'; return }
-  if (activeKey.value === undefined) { editorError.value = '原 Key 不可用，请重新选择通道'; return }
+  if (value.mode === 'question') {
+    if (!activeKey.value) { editorError.value = '问答巡检须选择可用的客户端 Key'; return }
+    if (!value.question_id || (props.questions.length > 0 && !props.questions.some(q => q.id === value.question_id))) {
+      editorError.value = '请选择有效的巡检题目'
+      return
+    }
+  } else if (activeKey.value === undefined) {
+    editorError.value = '原 Key 不可用，请重新选择通道'
+    return
+  }
   if (!value.model.trim() || (activeKey.value && !models.value.includes(value.model))) { editorError.value = '请填写或选择有效模型'; return }
   busy.value = true; error.value = ''; notice.value = ''
   try {
-    snapshot.value = await request<Snapshot>('monitor', { task_id: editingId.value, name: taskName.value.trim(), settings: copySettings(value, byGroup.value), expected_generation: editGeneration.value })
+    snapshot.value = await request<Snapshot>('monitor', { task_id: editingId.value, name: taskName.value.trim(), settings: payloadSettings(value, byGroup.value), expected_generation: editGeneration.value })
     notice.value = '已保存，复测命中清零'
     dialog.value?.close()
   } catch (e) { editorError.value = failure(e) } finally { busy.value = false }
@@ -326,9 +405,19 @@ async function deleteTask() {
 }
 async function toggleScheduled(task: Task) {
   if (busy.value) return
-  const value = copySettings(task.state.settings)
+  const dynamic = !!task.state.settings.group_ids?.length
+  const value = copySettings(task.state.settings, dynamic)
   if (!value.scheduled && needsChannel(task)) { error.value = '请先编辑旧任务，选择探针通道后再启用'; return }
-  if (value.client_key_id === undefined || (!value.scheduled && availableKey(props.keys, value.client_key_id) === undefined)) {
+  if (!value.scheduled && value.mode === 'question') {
+    if (!availableKey(props.keys, value.client_key_id)) {
+      error.value = '问答巡检须绑定可用 Key，请编辑任务后再启用'
+      return
+    }
+    if (!value.question_id) {
+      error.value = '问答巡检缺少题目，请编辑任务选择题目后再启用'
+      return
+    }
+  } else if (value.client_key_id === undefined || (!value.scheduled && availableKey(props.keys, value.client_key_id) === undefined)) {
     error.value = '原 Key 不可用，请编辑任务并重新选择通道'
     return
   }
@@ -336,7 +425,7 @@ async function toggleScheduled(task: Task) {
   if (!value.scheduled) value.auto_disable = false
   busy.value = true; error.value = ''; notice.value = ''
   try {
-    snapshot.value = await request<Snapshot>('monitor', { task_id: task.id, name: task.name, settings: value, expected_generation: task.state.generation })
+    snapshot.value = await request<Snapshot>('monitor', { task_id: task.id, name: task.name, settings: payloadSettings(value, dynamic), expected_generation: task.state.generation })
     notice.value = value.scheduled ? `任务已启用${task.state.paused ? '，仍为暂停状态' : ''}` : '任务已关闭，自动停用已关闭'
   } catch (e) { error.value = failure(e) } finally { busy.value = false }
 }
@@ -389,7 +478,8 @@ onMounted(load)
           <div class="inline task-title-group">
             <strong>{{ task.name }}</strong>
             <span class="badge" :class="{ healthy: taskStatus(task) === '运行中', failed: taskStatus(task) === '同步异常' }">{{ taskStatus(task) }}</span>
-            <span class="badge" :class="{ degraded: task.state.settings.auto_disable }">{{ task.state.settings.auto_disable ? '自动停用' : '仅监测' }}</span>
+            <span class="badge" :class="{ 'mode-question': taskMode(task.state.settings) === 'question' }">{{ taskMode(task.state.settings) === 'question' ? '问答巡检' : '门票探针' }}</span>
+            <span v-if="taskMode(task.state.settings) === 'probe'" class="badge" :class="{ degraded: task.state.settings.auto_disable }">{{ task.state.settings.auto_disable ? '自动停用' : '仅监测' }}</span>
           </div>
           <div class="inline task-actions">
             <div class="inline task-ops">
@@ -402,6 +492,10 @@ onMounted(load)
         </div>
         <div class="inline muted task-info num">
           <span class="task-model">{{ task.state.settings.model || '未选模型' }}</span>
+          <template v-if="taskMode(task.state.settings) === 'question'">
+            <span>题目：{{ questionLabel(task.state.settings.question_id) }}</span>
+            <span>思考强度：{{ effortLabel(task.state.settings.effort) }}</span>
+          </template>
           <span v-if="needsChannel(task)">请编辑任务选择探针通道</span>
           <span v-else-if="task.state.settings.client_key_id === null">{{ internalChannel }}</span>
           <span v-else>任务 Key：{{ keyNames.get(task.state.settings.client_key_id) || (catalogLoading ? '加载中' : '名称不可用') }}</span>
@@ -439,9 +533,16 @@ onMounted(load)
                 <small class="num">下次可执行 {{ time(availability?.next_allowed_ms) }}</small>
               </div>
               <div class="account-col num">
-                <span class="col-main">降级命中 {{ status?.streak || 0 }} / {{ task.state.settings.degradation_policy === 'immediate' ? 1 : 2 }}</span>
-                <small>账号处置 {{ actionLabel(status?.action || '') }}</small>
-                <small v-if="status?.action_detail">{{ status.action_detail }}</small>
+                <template v-if="taskMode(task.state.settings) === 'question'">
+                  <span class="col-main">问答巡检</span>
+                  <small>思考强度：{{ effortLabel(task.state.settings.effort) }}</small>
+                  <small>仅记录结果，不自动停用</small>
+                </template>
+                <template v-else>
+                  <span class="col-main">降级命中 {{ status?.streak || 0 }} / {{ task.state.settings.degradation_policy === 'immediate' ? 1 : 2 }}</span>
+                  <small>账号处置 {{ actionLabel(status?.action || '') }}</small>
+                  <small v-if="status?.action_detail">{{ status.action_detail }}</small>
+                </template>
               </div>
               <button class="account-control" :disabled="busy || !task.state.settings.scheduled"
                 :aria-label="(status?.paused ? '继续监控 ' : '暂停监控 ') + task.name + ' / ' + (account?.name || id)"
@@ -463,6 +564,7 @@ onMounted(load)
       <p>暂停或保存会清空确认链，不撤回已发请求，继续后按间隔执行，关闭任务同时关闭自动停用</p>
       <p>仅疑似降级按策略停用，超时或错误不触发停用，停用影响宿主账号且不会自动恢复，未确认动作需在账号管理核对</p>
       <p>内部通道由宿主指定账号，绑定 Key 时按 Key 限定范围。未配置代理时服务器直连，已配置则固定走账号代理，失败不回退，令牌需在宿主刷新</p>
+      <p>问答巡检模式支持 OpenAI OAuth 与 SIWC 账号，通过宿主 Key 调用官方 Responses API 执行题目并记录答对/答错/失败历史，不触发自动停用，不响应 Codex turnStateCheck 唤醒</p>
     </div></details>
   </section>
 
@@ -482,16 +584,38 @@ onMounted(load)
       <div class="editor-body">
         <fieldset :disabled="busy" class="editor-sections">
           <section class="editor-section">
+            <div class="mode-bar">
+              <div class="segments monitor-mode" role="group" aria-label="监控模式">
+                <button type="button" :class="{ active: settings.mode === 'probe' }" :aria-pressed="settings.mode === 'probe'" @click="selectMonitorMode('probe')">门票探针 (仅 OAuth)</button>
+                <button type="button" :class="{ active: settings.mode === 'question' }" :aria-pressed="settings.mode === 'question'" @click="selectMonitorMode('question')">问答巡检 (支持 OAuth / SIWC)</button>
+              </div>
+            </div>
             <label>任务名称<input v-model="taskName" required autofocus aria-label="任务名称"></label>
             <div class="form-grid model-grid">
               <label>监控客户端Key<select v-model="settings.client_key_id" aria-label="监控客户端Key" @change="changeKey">
-                <option :value="null">{{ internalChannel }}</option>
-                <option v-if="activeKey === undefined" disabled :value="settings.client_key_id">{{ settings.client_key_id === '' ? '请选择探针通道' : '原 Key 不可用，请重新选择' }}</option>
+                <option v-if="settings.mode === 'probe'" :value="null">{{ internalChannel }}</option>
+                <option v-else disabled :value="null">请选择 Key（问答巡检须绑定 Key）</option>
+                <option v-if="activeKey === undefined" disabled :value="settings.client_key_id">{{ settings.client_key_id === '' ? (settings.mode === 'question' ? '请选择客户端 Key' : '请选择探针通道') : '原 Key 不可用，请重新选择' }}</option>
                 <option v-for="key in props.keys.filter(k => k.enabled)" :key="key.id" :value="key.id">{{ key.name || key.id }}</option>
               </select></label>
-              <label v-if="settings.client_key_id === null">监控模型<input v-model.trim="settings.model" aria-label="监控模型" placeholder="输入实际上游模型名"></label>
-              <label v-else-if="activeKey === undefined">监控模型<input disabled :value="settings.model" aria-label="监控模型"></label>
+              <label v-if="settings.mode === 'probe' && settings.client_key_id === null">监控模型<input v-model.trim="settings.model" aria-label="监控模型" placeholder="输入实际上游模型名"></label>
+              <label v-else-if="activeKey === undefined || !activeKey">监控模型<input disabled :value="settings.model" aria-label="监控模型"></label>
               <label v-else>监控模型<select v-model="settings.model" aria-label="监控模型" :disabled="modelsLoading || !models.length"><option v-if="!models.length" :value="modelsError ? settings.model : ''">{{ modelsLoading ? '正在加载可见模型' : modelsError ? settings.model || '模型加载失败' : settings.client_key_id ? '暂无可见模型' : '请先选择Key' }}</option><option v-for="model in models" :key="model" :value="model">{{ model }}</option></select><small v-if="modelsError" role="alert">模型加载失败 {{ modelsError }} <button class="text-button" type="button" @click="loadModels(true)">重试</button></small><small v-else-if="settings.client_key_id && !modelsLoading && !models.length">所选Key暂无可见模型，请在宿主检查模型范围</small></label>
+            </div>
+            <div v-if="settings.mode === 'question'" class="form-grid question-grid">
+              <label>巡检题目<select v-model="settings.question_id" aria-label="巡检题目">
+                <option v-if="!props.questions.length" :value="null" disabled>暂无可用题目</option>
+                <option v-if="settings.question_id && props.questions.length && !props.questions.some(q => q.id === settings!.question_id)" :value="settings.question_id" disabled>原题目已移除（{{ settings.question_id }}）</option>
+                <option v-for="q in props.questions" :key="q.id" :value="q.id">{{ q.title }}（{{ q.category }}）</option>
+              </select></label>
+              <label>思考强度<select v-model="settings.effort" aria-label="巡检思考强度">
+                <option value="default">默认</option>
+                <option value="low">低</option>
+                <option value="medium">中</option>
+                <option value="high">高</option>
+                <option value="xhigh">极高</option>
+                <option value="max">最高</option>
+              </select></label>
             </div>
           </section>
 
@@ -506,9 +630,9 @@ onMounted(load)
                 </button>
               </div>
             </div>
-            <AccountPicker v-if="!byGroup" v-model="settings.account_ids" :accounts="props.accounts" mode="monitor" />
+            <AccountPicker v-if="!byGroup" v-model="settings.account_ids" :accounts="props.accounts" :mode="settings.mode === 'question' ? 'monitor_question' : 'monitor'" />
             <section v-else class="group-picker" aria-label="按分组监控">
-              <p class="muted group-desc">自动同步已启用的 OpenAI OAuth 账号，跨组去重，空组也可保存<br>超过 {{ limit }} 个账号会暂停该任务的检测</p>
+              <p class="muted group-desc">{{ settings.mode === 'question' ? '自动同步已启用的 OpenAI OAuth / SIWC 账号，跨组去重，空组也可保存' : '自动同步已启用的 OpenAI OAuth 账号（不含 SIWC），跨组去重，空组也可保存' }}<br>超过 {{ limit }} 个账号会暂停该任务的检测</p>
               <p v-if="settings.auto_disable" class="alert warning">新加入分组的账号也会应用自动停用策略</p>
               <div v-if="groupLoadError" role="alert" class="alert error">
                 分组加载失败：{{ groupLoadError }}
@@ -553,14 +677,14 @@ onMounted(load)
             </section>
           </section>
 
-          <section class="editor-section">
+          <section class="editor-section" :class="{ 'full-span': settings.mode === 'question' }">
             <div class="inline monitor-toggles">
-              <label class="choice toggle-pill"><input v-model="settings.scheduled" type="checkbox" @change="!settings.scheduled && (settings.auto_disable = false)">启用定时探针</label>
+              <label class="choice toggle-pill"><input v-model="settings.scheduled" type="checkbox" @change="!settings.scheduled && (settings.auto_disable = false)">{{ settings.mode === 'question' ? '启用定时巡检' : '启用定时探针' }}</label>
               <label class="choice toggle-pill"><input v-model="settings.idle_backoff" type="checkbox">空闲时逐级翻倍（最多3次）</label>
             </div>
             <div class="form-grid">
               <label>测试间隔（分钟）<input v-model.number="settings.interval_minutes" type="number" min="5" max="1440" step="1"></label>
-              <label>每日每账号最大测试次数<input v-model.number="settings.daily_max" type="number" aria-label="每日每账号最大测试次数" min="1" max="1440" step="1"><small>一次探针任务计1次，确认复测另计1次</small></label>
+              <label>每日每账号最大测试次数<input v-model.number="settings.daily_max" type="number" aria-label="每日每账号最大测试次数" min="1" max="1440" step="1"><small>{{ settings.mode === 'question' ? '每次问答巡检计1次，消耗所选 Key 额度' : '一次探针任务计1次，确认复测另计1次' }}</small></label>
             </div>
             <div class="quiet-row">
               <label class="choice toggle-pill"><input v-model="quietEnabled" type="checkbox">启用不测试时段</label>
@@ -569,10 +693,11 @@ onMounted(load)
                 <label>不测试结束<input v-model="settings.quiet_hours.end" type="time" aria-label="不测试结束" required></label>
               </div>
             </div>
-            <p class="muted field-hint">北京时间每日零点重置，时段可跨午夜，限制优先于复测，手动探针不计数、不触发自动停用</p>
+            <p v-if="settings.mode === 'question'" class="muted field-hint">北京时间每日零点重置，时段可跨午夜；问答巡检记录答对/答错/失败历史，不触发自动停用，不响应 Codex turnStateCheck 唤醒</p>
+            <p v-else class="muted field-hint">北京时间每日零点重置，时段可跨午夜，限制优先于复测，手动探针不计数、不触发自动停用</p>
           </section>
 
-          <section class="editor-section risk-section" :class="{ active: settings.auto_disable }">
+          <section v-if="settings.mode === 'probe'" class="editor-section risk-section" :class="{ active: settings.auto_disable }">
             <label class="choice toggle-pill risk-toggle"><input v-model="settings.auto_disable" type="checkbox" :disabled="!settings.scheduled">启用自动停用账号</label>
             <div v-if="settings.auto_disable" class="alert warning">仅明确疑似降级时触发停用，{{ settings.degradation_policy === 'immediate' ? '立即停用不复测，误停风险较高' : '等待后复测仍疑似降级才停用' }}，账号不会自动恢复</div>
             <div class="form-grid">
@@ -686,6 +811,18 @@ onMounted(load)
   margin: 12px 0 0;
 }
 .model-grid { margin-top: 12px; }
+.mode-bar { margin-bottom: 12px; }
+.monitor-mode {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(100%, 460px);
+  background: var(--surface);
+  padding: 4px;
+  gap: 4px;
+}
+.monitor-mode button { min-height: 36px; font-weight: 550; }
+.monitor-mode button.active { background: var(--tint); color: var(--primary); box-shadow: none; }
+.question-grid { margin-top: 12px; }
 .scope-section { background: var(--surface-sunken); }
 .scope-bar { margin-bottom: 12px; }
 .scope-mode {
@@ -751,8 +888,9 @@ onMounted(load)
 .help p:last-child { margin-bottom: 0; }
 @media (min-width: 1024px) {
   .editor-sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .editor-section:first-child, .scope-section { grid-column: 1 / -1; }
+  .editor-section:first-child, .scope-section, .editor-section.full-span { grid-column: 1 / -1; }
   .editor-section:first-child { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; }
+  .editor-section:first-child > .mode-bar, .editor-section:first-child > .question-grid { grid-column: 1 / -1; margin: 0; }
   .editor-section .model-grid { margin-top: 0; }
   .monitor-accounts li { padding-block: 8px; }
 }

@@ -16,7 +16,9 @@ const matches = computed(() => {
   const rows = filterOptions(options.value, query.value, group.value)
   return selectedOnly.value ? rows.filter(row => selected.value.has(row.id)) : rows
 })
-const remaining = computed(() => props.mode === 'monitor' ? Math.max(0, monitorLimit - selected.value.size) : Infinity)
+const isMonitor = computed(() => props.mode === 'monitor' || props.mode === 'monitor_question')
+const isQuestion = computed(() => props.mode === 'question' || props.mode === 'monitor_question')
+const remaining = computed(() => isMonitor.value ? Math.max(0, monitorLimit - selected.value.size) : Infinity)
 const eligible = computed(() => matches.value.filter(row => !row.reason && !selected.value.has(row.id)))
 const canRemove = computed(() => matches.value.some(row => selected.value.has(row.id)))
 
@@ -44,8 +46,8 @@ function change(rows: AccountOption[], add: boolean) {
   <section class="picker" aria-label="选择账号">
     <div class="selection-header">
       <div class="inline picker-title">
-        <strong>{{ mode === 'monitor' ? '监控账号' : '账号' }}</strong>
-        <span class="badge healthy" role="status">已选 {{ selected.size }}<template v-if="mode === 'monitor'"> / {{ monitorLimit }}</template></span>
+        <strong>{{ isMonitor ? '监控账号' : '账号' }}</strong>
+        <span class="badge healthy" role="status">已选 {{ selected.size }}<template v-if="isMonitor"> / {{ monitorLimit }}</template></span>
       </div>
       <div class="inline global-actions">
         <label class="choice view-toggle"><input v-model="selectedOnly" type="checkbox">只看已选</label>
@@ -77,8 +79,8 @@ function change(rows: AccountOption[], add: boolean) {
         <span class="details">
           <AccountIdentity :account="row.account" :fallback="row.id" />
           <small v-if="row.account">
-            {{ row.account.provider }} · {{ row.account.authentication_kind }}
-            <template v-if="mode !== 'question'"> · {{ row.account.proxy_configured ? '账号代理' : '服务器直连' }}</template>
+            {{ row.account.provider }}
+            <template v-if="!isQuestion"> · {{ row.account.proxy_configured ? '账号代理' : '服务器直连' }}</template>
           </small>
           <small v-if="row.reason" class="reason">{{ row.reason }}</small>
         </span>

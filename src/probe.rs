@@ -86,6 +86,11 @@ pub fn eligibility_with_options(
     account: &AuthRuntimeAccount,
     allow_disabled: bool,
 ) -> Result<(), &'static str> {
+    if account.provider_id == "openai" && account.authentication_kind == "siwc" {
+        return Err(
+            "门票探针仅适用于 OpenAI OAuth 账号；SIWC 账号走官方 Responses API，无 Codex turn-state 门票，请改用问答测试或问答巡检",
+        );
+    }
     if account.provider_id != "openai" || account.authentication_kind != "oauth" {
         return Err("门票探针仅适用于OpenAI OAuth账号");
     }
@@ -1274,6 +1279,33 @@ fn parse_completion_with_text(body: &[u8]) -> Result<(Option<String>, Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eligibility_rejects_siwc_and_accepts_oauth() {
+        let make = |kind: &str, enabled: bool| -> AuthRuntimeAccount {
+            serde_json::from_value(json!({
+                "account_id": "acct-1",
+                "provider_id": "openai",
+                "credential_revision": 1,
+                "name": "Test",
+                "authentication_kind": kind,
+                "enabled": enabled,
+                "credential_state": "ready",
+                "has_refresh_token": false
+            }))
+            .unwrap()
+        };
+        assert!(eligibility(&make("oauth", true)).is_ok());
+        assert!(eligibility(&make("oauth", false)).is_err());
+        assert!(eligibility_with_options(&make("oauth", false), true).is_ok());
+
+        let siwc = make("siwc", true);
+        let err = eligibility(&siwc).unwrap_err();
+        assert!(err.contains("SIWC"));
+        assert!(err.contains("Responses API"));
+        assert!(eligibility_with_options(&siwc, true).is_err());
+        assert!(eligibility(&make("siwc", false)).is_err());
+        assert!(eligibility(&make("api_key", true)).is_err());
+    }
     #[test]
     fn error_envelopes_are_classified_without_returning_upstream_text() {
         let message = "The model is not supported fixture-secret";

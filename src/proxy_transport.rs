@@ -692,4 +692,38 @@ mod tests {
         assert_eq!(normalize_installation_id(Some("bad\nid".into())), None);
         assert_eq!(normalize_installation_id(None), None);
     }
+
+    #[test]
+    fn v1_export_strictly_rejects_siwc_for_codex_probe() {
+        let account: AuthRuntimeAccount = serde_json::from_value(serde_json::json!({
+            "account_id": "acct-siwc",
+            "provider_id": "openai",
+            "credential_revision": 1,
+            "name": "SIWC",
+            "upstream_account_id": "upstream-siwc",
+            "upstream_user_id": "user-siwc",
+            "authentication_kind": "siwc",
+            "enabled": true,
+            "credential_state": "ready",
+            "has_refresh_token": true
+        }))
+        .unwrap();
+        let export: Export = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "documents": [{
+                "provider": "openai",
+                "accounts": [{
+                    "authenticationKind": "siwc",
+                    "accountId": "upstream-siwc",
+                    "userId": "user-siwc",
+                    "credentials": {
+                        "schemaVersion": 2,
+                        "accessToken": "fixture-siwc-access"
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(export.selected(&account, 0).is_err());
+    }
 }

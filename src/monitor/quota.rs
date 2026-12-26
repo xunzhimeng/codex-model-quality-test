@@ -87,6 +87,7 @@ impl Registry {
         for task in &self.tasks {
             let state = &task.state;
             if !state.settings.scheduled
+                || !state.settings.mode.is_probe()
                 || !state.settings.quota_recheck
                 || state.paused
                 || state.group_error.is_some()
@@ -320,5 +321,9 @@ mod tests {
         let mut on_event = registry_with(true, now);
         assert!(!on_event.request_wake("acct-1", reset + 15_000, true, reset + 15_000, None));
         assert!(on_event.request_wake("acct-1", after_grace + 1, true, after_grace + 1, None));
+
+        let mut question_mode = registry_with(true, now);
+        question_mode.tasks[0].state.settings.mode = crate::monitor::MonitorMode::Question;
+        assert!(question_mode.quota_plan(after_grace).is_empty());
     }
 }

@@ -88,7 +88,12 @@ async fn admin_response(
     for attempt in 0..max_attempts {
         let request = HttpRequest {
             settings: Value::Null,
-            method: if encoded_body.is_some() { "POST" } else { "GET" }.into(),
+            method: if encoded_body.is_some() {
+                "POST"
+            } else {
+                "GET"
+            }
+            .into(),
             uri: uri.clone(),
             version: Version::Http11,
             timeout_ms: Some(HOST_ADMIN_TIMEOUT_MS),
@@ -263,6 +268,12 @@ pub async fn get(host: &HostClient, id: &str) -> Result<AccountInfo, String> {
     Err("账号不存在或超出目录上限，请刷新列表".into())
 }
 
+pub fn question_supported(account: &AuthRuntimeAccount) -> bool {
+    account.enabled
+        && account.provider_id == "openai"
+        && matches!(account.authentication_kind.as_str(), "oauth" | "siwc")
+}
+
 pub fn label(account: &AuthRuntimeAccount, info: &AccountInfo) -> String {
     // 宿主本地名称才是别称，默认名称或邮箱占位不应遮住旧账号的备注
     let email = info.email.as_deref().map(str::trim);
@@ -382,8 +393,31 @@ mod tests {
         );
     }
     #[test]
+    fn question_supported_allows_enabled_openai_oauth_and_siwc() {
+        let make = |provider: &str, kind: &str, enabled: bool| -> AuthRuntimeAccount {
+            serde_json::from_value(json!({
+                "account_id": "acct-1",
+                "provider_id": provider,
+                "credential_revision": 1,
+                "name": "Test",
+                "authentication_kind": kind,
+                "enabled": enabled,
+                "credential_state": "ready",
+                "has_refresh_token": false
+            }))
+            .unwrap()
+        };
+        assert!(question_supported(&make("openai", "oauth", true)));
+        assert!(question_supported(&make("openai", "siwc", true)));
+        assert!(!question_supported(&make("openai", "siwc", false)));
+        assert!(!question_supported(&make("openai", "oauth", false)));
+        assert!(!question_supported(&make("openai", "api_key", true)));
+        assert!(!question_supported(&make("anthropic", "oauth", true)));
+    }
+
+    #[test]
     fn host_admin_timeout_and_retry_policy() {
-        assert!(HOST_ADMIN_TIMEOUT_MS >= 10_000);
+        const { assert!(HOST_ADMIN_TIMEOUT_MS >= 10_000) };
         assert!(should_retry_admin_status(408, true));
         assert!(!should_retry_admin_status(408, false));
         assert!(!should_retry_admin_status(404, true));

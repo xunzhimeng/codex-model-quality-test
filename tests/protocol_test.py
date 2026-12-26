@@ -102,6 +102,8 @@ class Host:
         self.on_model = None
         self.bad_stream = False
         self.model_count = 0
+        self.model_requests = []
+        self.account_auth_kind = 'oauth'
         self.account_enabled = True
         self.account_notes = '测试账号'
         self.account_name = 'OpenAI 账号'
@@ -189,7 +191,7 @@ class Host:
         method=msg['method']; params=msg['params']; self.calls.append(method)
         # 解码后的业务JSON可超过64KiB；控制元数据上限由read_frame独立检查。
         result={}; payload=b''
-        account={'account_id':self.runtime_id,'provider_id':'openai','credential_revision':1,'name':'OpenAI 账号','email':'fixture@example.test','upstream_user_id':self.upstream_user_id,'upstream_account_id':'fixture-upstream','plan_type':'plus','authentication_kind':'oauth','enabled':self.account_enabled,'credential_state':'ready','has_refresh_token':False,'access_token_expires_at_ms':None,'next_refresh_at_ms':None}
+        account={'account_id':self.runtime_id,'provider_id':'openai','credential_revision':1,'name':'OpenAI 账号','email':'fixture@example.test','upstream_user_id':self.upstream_user_id,'upstream_account_id':'fixture-upstream','plan_type':'plus','authentication_kind':self.account_auth_kind,'enabled':self.account_enabled,'credential_state':'ready','has_refresh_token':False,'access_token_expires_at_ms':None,'next_refresh_at_ms':None}
         if method.startswith('host.auth.'):
             assert params=={}; request=json.loads(body)
             if method=='host.auth.list': payload=dump({'accounts':[account] if self.account_exists else [],'next_cursor':None})
@@ -264,8 +266,11 @@ class Host:
             version=(old['version']+1) if old else 1
             self.states[key]={'value':params['value'],'version':version,'schema_version':1}; result={'version':version}
         elif method=='host.model.execute':
-            assert params['client_key_id']=='fixture-key' and params['account_id']=='fixture-account'
-            assert json.loads(body)['reasoning']['effort']=='medium'
+            known_ids={'fixture-account',*(a['id'] for a in self.extra_accounts)}
+            assert params['client_key_id']=='fixture-key' and params['account_id'] in known_ids
+            req_body=json.loads(body)
+            assert req_body['store'] is False
+            self.model_requests.append((params,req_body))
             assert self.states['history']['value']['records'][-1]['status']=='running'
             self.model_count+=1
             if self.on_model:self.on_model(msg)
@@ -323,7 +328,7 @@ class Host:
             if uri.path=='/api/admin/accounts':
                 assert params['method']=='GET' and not body
                 assert set(parse_qs(uri.query))=={'page','pageSize'}
-                primary={'id':'fixture-account','provider':'openai','authenticationKind':'oauth','name':self.account_name,'email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':self.account_groups,'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}
+                primary={'id':'fixture-account','provider':'openai','authenticationKind':self.account_auth_kind,'name':self.account_name,'email':'fixture@example.test','notes':self.account_notes,'enabled':self.account_enabled,'groups':self.account_groups,'modelAccess':self.model_policy,'outboundProxyEndpoint':'http://127.0.0.1' if self.proxy_configured else None}
                 if self.account_client_profile is not None:
                     primary['clientProfile']=self.account_client_profile
                 items=[primary] if self.account_exists else []
@@ -2352,6 +2357,75 @@ class Integration(unittest.TestCase):
         for hdrs in self.host.account_http_headers[2:]:
             self.assertEqual(hdrs.get('version'),self.host.client_profile['codexVersion'])
             self.assertEqual(hdrs.get('user-agent'),self.host.client_profile['userAgent'])
+    def test_siwc_protocol_separation_manual_and_scheduled_question_monitor(self):
+        self.host.account_auth_kind='siwc'
+        status,catalog=self.host.call('GET','catalog')
+        self.assertEqual(status,200,catalog)
+        acct=catalog['accounts'][0]
+        self.assertEqual(acct['authentication_kind'],'siwc')
+        self.assertIs(acct['probe_supported'],False)
+        self.assertIs(acct['question_supported'],True)
+
+        # 1. 手动 probe 对 SIWC 明确拒绝且绝不发送 Codex 探针或导出凭据
+        status,err=self.run_request('siwc-probe-denied','probe')
+        self.assertEqual(status,400,err)
+        self.assertIn('SIWC',err['error'])
+        self.assertEqual(self.host.export_count,0)
+        self.assertEqual(self.host.account_http,[])
+        self.assertEqual(self.host.proxy.connects,0)
+
+        # 2. 手动 question 对 SIWC 正常通过 host.model.execute (store=false)
+        status,res=self.run_request('siwc-question-ok','question')
+        self.assertEqual(status,200,res)
+        self.assertEqual(res['record']['status'],'correct')
+        self.assertEqual(self.host.model_count,1)
+        self.assertIs(self.host.model_requests[-1][1]['store'],False)
+        self.assertEqual(self.host.model_requests[-1][1]['reasoning']['effort'],'medium')
+
+        # 3. 定时监控 probe 模式拒绝 SIWC，question 模式校验题目存在性
+        self.assertEqual(self.new_task('siwc-probe-task',mode='probe',auto_disable=False)[0],400)
+        self.assertEqual(self.new_task('siwc-missing-q',mode='question',auto_disable=False,question_id='no_such_q')[0],400)
+
+        # 4. 定时监控 question 模式接受 SIWC 账号（含动态分组过滤 OAuth + SIWC）
+        self.host.extra_accounts=[{'id':'oauth-peer','authenticationKind':'oauth'}]
+        status,snap=self.new_task('siwc-question-monitor',mode='question',auto_disable=False,question_id='candy',effort='high',account_ids=[],group_ids=['fixture-group'])
+        self.assertEqual(status,200,snap)
+        task=snap['tasks'][0]
+        self.assertEqual(task['state']['settings']['mode'],'question')
+        self.assertEqual(sorted(task['state']['settings']['account_ids']),['fixture-account','oauth-peer'])
+
+        # 5. 被动 turnStateCheck 换票通知不唤醒问答巡检任务
+        self.host.completed('siwc-tsc-ignored',body={'turnStateCheck':{'status':'rotated','transport':'http_sse','distinctSessions':1,'distinctTokens':1}})
+        self.assertEqual(self.monitor_snapshot()['total_runs'],0)
+
+        # 6. 定时巡检到期执行 execute_question（正确、答错、调用失败均干净落盘且不触发自动停用）
+        self.host.extra_accounts=[]
+        self.host.call('POST','monitor',{'task_id':task['id'],'name':'siwc-question-monitor','settings':{**task['state']['settings'],'group_ids':[],'account_ids':['fixture-account']},'expected_generation':task['state']['generation']})
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.assertEqual(self.monitor_snapshot()['total_runs'],1)
+        self.assertEqual(self.host.export_count,0)
+        self.assertEqual(self.host.model_requests[-1][1]['reasoning']['effort'],'high')
+        rec=self.host.call('GET','history')[1]['records'][-1]
+        self.assertEqual(rec['mode'],'question')
+        self.assertEqual(rec['status'],'correct')
+        self.assertEqual(rec['metrics']['source'],'scheduled')
+        self.assertEqual(rec['metrics']['monitor']['mode'],'question')
+        self.assertNotIn('busy_fallback',rec['metrics'])
+
+        self.host.model_answer='999'
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        rec_wrong=self.host.call('GET','history')[1]['records'][-1]
+        self.assertEqual(rec_wrong['status'],'wrong')
+        self.assertEqual(self.host.disable_count,0)
+
+        self.host.model_fault='upstream';self.host.model_http_status=503
+        self.due();self.host.call('plugin.reconcile',stage='maintenance')
+        self.host.model_fault=None
+        rec_err=self.host.call('GET','history')[1]['records'][-1]
+        self.assertEqual(rec_err['status'],'failed')
+        self.assertEqual(self.host.disable_count,0)
+        self.assertEqual(self.monitor_snapshot()['total_runs'],3)
+
     def test_custom_bank_compare_and_swap(self):
         q={'id':'custom_sum','title':'加法','category':'数学','prompt':'17+28，只输出整数','answer':'45'}
         self.assertEqual(self.host.call('POST','questions',{'questions':[q],'expected_version':None})[0],200)

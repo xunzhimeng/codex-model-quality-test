@@ -1,5 +1,12 @@
 import type { Account, AccountGroup } from './api'
 
+export function authKindBadge(kind?: string | null): { label: string; className: string } | null {
+  if (kind === 'siwc') return { label: 'SIWC', className: 'auth-siwc' }
+  if (kind === 'oauth') return { label: 'OAuth', className: 'auth-oauth' }
+  if (kind === 'api_key') return { label: 'API Key', className: 'auth-key' }
+  return kind ? { label: kind, className: 'auth-other' } : null
+}
+
 // ALL 是测试用的汇总组，只在看板隐藏，不能从任务配置或测试选择器移除
 export function isDashboardGroup(group: AccountGroup) {
   return group.name !== 'ALL'
@@ -28,7 +35,7 @@ export function matchesAccount(account: Account | undefined, query: string) {
   const search = query.trim().toLowerCase()
   if (!search) return true
   if (!account) return false
-  return [account.name, account.email, account.id, account.provider, ...account.groups.map(g => g.name)]
+  return [account.name, account.email, account.id, account.provider, account.authentication_kind, ...account.groups.map(g => g.name)]
     .some(value => value?.toLowerCase().includes(search))
 }
 

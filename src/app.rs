@@ -215,6 +215,24 @@ async fn client_keys(host: &HostClient) -> Result<Vec<ClientKey>, String> {
     }
 }
 
+pub(crate) fn catalog_account_json(
+    account: &AuthRuntimeAccount,
+    identity: &accounts::AccountInfo,
+) -> Value {
+    json!({
+        "id": account.account_id,
+        "name": accounts::label(account, identity),
+        "email": identity.email.as_ref().or(account.email.as_ref()),
+        "groups": identity.groups,
+        "provider": account.provider_id,
+        "authentication_kind": account.authentication_kind,
+        "enabled": account.enabled,
+        "probe_supported": probe::eligibility(account).is_ok(),
+        "question_supported": accounts::question_supported(account),
+        "proxy_configured": identity.proxy_endpoint.as_ref().is_some_and(|s| !s.is_empty())
+    })
+}
+
 impl App {
     fn lock_account(&self, id: &str) -> Result<AccountGuard, String> {
         let mut accounts = self.accounts.lock().map_err(|_| "账号测试锁不可用")?;
@@ -249,17 +267,7 @@ impl App {
                 let mut accounts = Vec::new();
                 for a in runtime? {
                     let identity = info.get(&a.account_id).ok_or("账号目录已变化，请刷新")?;
-                    accounts.push(json!({
-                        "id": a.account_id,
-                        "name": accounts::label(&a, identity),
-                        "email": identity.email.as_ref().or(a.email.as_ref()),
-                        "groups": identity.groups,
-                        "provider": a.provider_id,
-                        "authentication_kind": a.authentication_kind,
-                        "enabled": a.enabled,
-                        "probe_supported": probe::eligibility(&a).is_ok(),
-                        "proxy_configured": identity.proxy_endpoint.as_ref().is_some_and(|s| !s.is_empty())
-                    }));
+                    accounts.push(catalog_account_json(&a, identity));
                 }
                 let keys = keys?;
                 let (custom, version) = custom?;
@@ -742,6 +750,61 @@ mod tests {
         r.effort = "unsafe".into();
         assert!(r.validate().is_err());
     }
+    #[test]
+    fn catalog_payload_exposes_auth_kind_and_probe_vs_question_support() {
+        let make = |kind: &str, enabled: bool| -> (AuthRuntimeAccount, accounts::AccountInfo) {
+            let runtime: AuthRuntimeAccount = serde_json::from_value(json!({
+                "account_id": format!("acct-{kind}-{enabled}"),
+                "provider_id": "openai",
+                "credential_revision": 1,
+                "name": "Test",
+                "email": "u@example.test",
+                "authentication_kind": kind,
+                "enabled": enabled,
+                "credential_state": "ready",
+                "has_refresh_token": true
+            }))
+            .unwrap();
+            let info: accounts::AccountInfo = serde_json::from_value(json!({
+                "id": runtime.account_id,
+                "name": "Test",
+                "email": "u@example.test",
+                "notes": null,
+                "enabled": enabled,
+                "provider": "openai",
+                "authenticationKind": kind,
+                "groups": [],
+                "modelAccess": { "mode": "all", "models": [] },
+                "outboundProxyEndpoint": null
+            }))
+            .unwrap();
+            (runtime, info)
+        };
+
+        let (siwc_rt, siwc_info) = make("siwc", true);
+        let siwc = catalog_account_json(&siwc_rt, &siwc_info);
+        assert_eq!(siwc["authentication_kind"], "siwc");
+        assert_eq!(siwc["probe_supported"], false);
+        assert_eq!(siwc["question_supported"], true);
+
+        let (oauth_rt, oauth_info) = make("oauth", true);
+        let oauth = catalog_account_json(&oauth_rt, &oauth_info);
+        assert_eq!(oauth["authentication_kind"], "oauth");
+        assert_eq!(oauth["probe_supported"], true);
+        assert_eq!(oauth["question_supported"], true);
+
+        let (siwc_off_rt, siwc_off_info) = make("siwc", false);
+        let siwc_off = catalog_account_json(&siwc_off_rt, &siwc_off_info);
+        assert_eq!(siwc_off["probe_supported"], false);
+        assert_eq!(siwc_off["question_supported"], false);
+
+        let (key_rt, key_info) = make("api_key", true);
+        let key = catalog_account_json(&key_rt, &key_info);
+        assert_eq!(key["authentication_kind"], "api_key");
+        assert_eq!(key["probe_supported"], false);
+        assert_eq!(key["question_supported"], false);
+    }
+
     #[test]
     fn transport_routes_scheduled_probes_through_host_and_keeps_manual_key_local() {
         assert!(!use_host_transport(false, Some("key")));

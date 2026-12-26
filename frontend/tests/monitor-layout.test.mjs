@@ -35,7 +35,7 @@ function task(name, scheduled, paused, ids = []) {
   }
 }
 
-async function panel({ accounts = [account], keys = [], getGroups, settings = {}, groupError } = {}) {
+async function panel({ accounts = [account], keys = [], questions = [], getGroups, settings = {}, groupError } = {}) {
   const tasks = [task('Alpha', true, false, ['a', 'removed']), task('Beta', true, true), task('Gamma', false, true)]
   tasks[0].state.last_error = '后台错误摘要'
   Object.assign(tasks[0].state.settings, settings)
@@ -54,7 +54,7 @@ async function panel({ accounts = [account], keys = [], getGroups, settings = {}
     './AccountIdentity.vue': identity, './AccountPicker.vue': accountPicker,
     './GroupTags.vue': groupTags, './GroupSummary.vue': load('GroupSummary.vue'), './dialog': load('dialog.ts'),
   }).default
-  const render = component.setup({ accounts, keys, catalogLoading: false }, { emit: (...args) => events.push(args) })
+  const render = component.setup({ accounts, keys, questions, catalogLoading: false }, { emit: (...args) => events.push(args) })
   await mounted()
   // 用真实模板渲染快照，直接触发对应控件的处理器，不依赖浏览器 DOM
   const html = () => renderToString(vue.createSSRApp({ render: () => (tree = render({}, [])) }))
@@ -68,6 +68,7 @@ async function panel({ accounts = [account], keys = [], getGroups, settings = {}
     .find(node => (node.props?.['aria-label'] || node.children) === label).props
   const view = label => segment('监控展示方式', label)
   const scope = label => segment('监控范围', label)
+  const monitorMode = label => segment('监控模式', label)
   const search = value => find(node => node.props?.type === 'search')['onUpdate:modelValue'](value)
   const submit = () => find(node => node.type === 'form').onSubmit({ preventDefault() {} })
   const checkbox = id => find(node => node.props?.type === 'checkbox' && node.props.value === id)
@@ -76,7 +77,7 @@ async function panel({ accounts = [account], keys = [], getGroups, settings = {}
     await button('编辑任务 Alpha').onClick({ currentTarget: null })
     return html()
   }
-  return { html, button, view, scope, search, calls, events, tasks, find, submit, checkbox, edit }
+  return { html, button, view, scope, monitorMode, search, calls, events, tasks, find, submit, checkbox, edit }
 }
 
 test('进入监控页加载任务，状态计数互斥，搜索与状态筛选可组合并清除', async () => {
@@ -437,4 +438,49 @@ test('旧无 Key 任务不能通过快捷启用切换内部通道，需手动选
   select['onUpdate:modelValue'](null); select.onChange()
   await submit()
   assert.equal(calls.at(-1)[1].settings.client_key_id, null)
+})
+
+test('监控编辑器支持切换问答巡检模式、选择题目与思考强度并纳入 SIWC 账号', async () => {
+  const siwc = { ...account, id: 'siwc-1', name: 'SIWC主力', authentication_kind: 'siwc', probe_supported: false, question_supported: true }
+  const keys = [{ id: 'k1', name: '全部测试', enabled: true }]
+  const questions = [{ id: 'candy', title: '糖果最坏情形', category: '组合', prompt: 'p', answer: '21' }, { id: 'crt', title: '同余约束', category: '数学', prompt: 'p', answer: '23' }]
+  const { html, button, scope, monitorMode, find, submit, calls } = await panel({
+    accounts: [account, siwc], keys, questions, getGroups,
+    settings: { mode: 'question', question_id: 'candy', effort: 'high', client_key_id: 'k1', account_ids: ['a', 'siwc-1'], model: 'key-model' },
+  })
+  const overview = await html()
+  assert.match(overview, /问答巡检/)
+  assert.match(overview, /题目：糖果最坏情形/)
+  assert.match(overview, /思考强度：高/)
+  assert.match(overview, /SIWC/)
+
+  await button('创建任务').onClick({ currentTarget: null })
+  await html()
+  find(node => node.props?.['aria-label'] === '任务名称')['onUpdate:modelValue']('SIWC巡检')
+  monitorMode('问答巡检 (支持 OAuth / SIWC)').onClick()
+  const qEditor = await html()
+  assert.match(qEditor, /巡检题目/)
+  assert.match(qEditor, /巡检思考强度/)
+  assert.doesNotMatch(qEditor, /启用自动停用账号/)
+  find(node => node.props?.['aria-label'] === '巡检题目')['onUpdate:modelValue']('crt')
+  find(node => node.props?.['aria-label'] === '巡检思考强度')['onUpdate:modelValue']('high')
+  await scope('按分组').onClick()
+  await html()
+  find(node => node.props?.type === 'checkbox' && node.props.value === 'g')['onUpdate:modelValue'](['g'])
+  assert.match(await html(), /预计监控 2 个账号/)
+  // 切回门票探针后，按分组预览应排除 SIWC，仅计 OAuth 账号
+  monitorMode('门票探针 (仅 OAuth)').onClick()
+  assert.match(await html(), /预计监控 1 个账号/)
+  monitorMode('问答巡检 (支持 OAuth / SIWC)').onClick()
+  await html()
+  find(node => node.props?.['aria-label'] === '巡检题目')['onUpdate:modelValue']('crt')
+  find(node => node.props?.['aria-label'] === '巡检思考强度')['onUpdate:modelValue']('high')
+  await submit()
+  const saved = calls.at(-1)[1].settings
+  assert.equal(saved.mode, 'question')
+  assert.equal(saved.question_id, 'crt')
+  assert.equal(saved.effort, 'high')
+  assert.equal(saved.auto_disable, false)
+  assert.equal(saved.client_key_id, 'k1')
+  assert.deepEqual(saved.group_ids, ['g'])
 })

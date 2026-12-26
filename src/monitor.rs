@@ -60,13 +60,17 @@ impl WsRotationWindow {
         self.total_requests >= WS_ROTATION_WARN_MIN_REQUESTS
             && self.max_distinct_sessions >= WS_ROTATION_WARN_MIN_SESSIONS
             && self.rotated_requests.saturating_mul(100)
-                >= self.total_requests.saturating_mul(WS_ROTATION_WARN_RATIO_PCT)
+                >= self
+                    .total_requests
+                    .saturating_mul(WS_ROTATION_WARN_RATIO_PCT)
     }
 
     fn wake_ratio_exceeded(&self) -> bool {
         if self.total_requests >= WS_ROTATION_WAKE_MIN_REQUESTS {
             self.rotated_requests.saturating_mul(100)
-                >= self.total_requests.saturating_mul(WS_ROTATION_WAKE_MIN_RATIO_PCT)
+                >= self
+                    .total_requests
+                    .saturating_mul(WS_ROTATION_WAKE_MIN_RATIO_PCT)
         } else {
             // 低流量新号快速通道：样本 >=8 且几乎全部都在换票（>=80%）才允许单会话连换直接唤醒
             self.total_requests >= WS_ROTATION_MIN_SESSION_STREAK
@@ -125,6 +129,7 @@ pub struct TurnStateWake {
 
 impl TurnStateWake {
     /// 解析宿主 `observer.observe` 附带的安全摘要载荷；旧宿主发空载荷时直接返回 None。
+    #[cfg(test)]
     pub fn from_payload(payload: &[u8]) -> Option<Self> {
         Self::from_payload_with_window(payload, None)
     }
@@ -213,6 +218,27 @@ fn default_daily_max() -> u32 {
 fn default_confirmation_delay() -> u32 {
     60
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMode {
+    #[default]
+    Probe,
+    Question,
+}
+impl MonitorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Question => "question",
+        }
+    }
+    pub fn is_probe(self) -> bool {
+        self == Self::Probe
+    }
+    pub fn is_question(self) -> bool {
+        self == Self::Question
+    }
+}
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DegradationPolicy {
@@ -286,6 +312,12 @@ pub struct Settings {
     pub auto_disable: bool,
     pub interval_minutes: u32,
     pub model: String,
+    #[serde(default)]
+    pub mode: MonitorMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, deserialize_with = "crate::key_scope::optional_key")]
     pub client_key_id: Option<String>,
     pub account_ids: Vec<String>,
@@ -315,6 +347,9 @@ impl Default for Settings {
             auto_disable: false,
             interval_minutes: 30,
             model: String::new(),
+            mode: MonitorMode::default(),
+            question_id: None,
+            effort: None,
             client_key_id: None,
             account_ids: vec![],
             group_ids: vec![],
@@ -330,6 +365,19 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn allows_account_kind(&self, provider: &str, authentication_kind: &str) -> bool {
+        provider == "openai"
+            && match self.mode {
+                MonitorMode::Probe => authentication_kind == "oauth",
+                MonitorMode::Question => matches!(authentication_kind, "oauth" | "siwc"),
+            }
+    }
+    pub fn effective_effort(&self) -> &str {
+        match self.mode {
+            MonitorMode::Probe => "default",
+            MonitorMode::Question => self.effort.as_deref().unwrap_or("default"),
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
         if !(5..=1440).contains(&self.interval_minutes) {
             return Err("间隔须为5至1440分钟".into());
@@ -343,8 +391,54 @@ impl Settings {
         if let Some(quiet) = &self.quiet_hours {
             quiet.validate()?;
         }
-        if self.auto_disable && !self.scheduled {
-            return Err("自动停用须同时启用后台定时探针".into());
+        match self.mode {
+            MonitorMode::Probe => {
+                if self.question_id.is_some() {
+                    return Err("门票探针模式不接受题目".into());
+                }
+                if self.effort.as_deref().is_some_and(|e| e != "default") {
+                    return Err("门票探针模式不接受思考强度".into());
+                }
+                if self.auto_disable && !self.scheduled {
+                    return Err("自动停用须同时启用后台定时探针".into());
+                }
+                if self.allow_busy_probe && self.client_key_id.is_none() {
+                    return Err("忙碌直连兜底探针须绑定 API Key（系统内部通道不支持）".into());
+                }
+            }
+            MonitorMode::Question => {
+                if self.auto_disable {
+                    return Err("问答巡检模式不支持自动停用账号".into());
+                }
+                if self.allow_busy_probe {
+                    return Err("问答巡检模式不支持忙碌直连兜底探针".into());
+                }
+                if self.quota_recheck {
+                    return Err("问答巡检模式不支持额度恢复自动复测".into());
+                }
+                if self.scheduled && self.client_key_id.is_none() {
+                    return Err("问答巡检须绑定客户端Key".into());
+                }
+                if let Some(qid) = &self.question_id {
+                    if qid.trim() != qid
+                        || qid.is_empty()
+                        || qid.len() > 64
+                        || qid.chars().any(char::is_control)
+                    {
+                        return Err("问答巡检题目无效".into());
+                    }
+                } else if self.scheduled {
+                    return Err("问答巡检须选择题目".into());
+                }
+                if let Some(effort) = &self.effort
+                    && !matches!(
+                        effort.as_str(),
+                        "default" | "low" | "medium" | "high" | "xhigh" | "max"
+                    )
+                {
+                    return Err("思考强度无效".into());
+                }
+            }
         }
         if (self.scheduled && self.model.is_empty())
             || self.model.trim() != self.model
@@ -358,9 +452,6 @@ impl Settings {
         }
         if self.group_ids.is_empty() && !self.excluded_account_ids.is_empty() {
             return Err("仅分组监控可排除账号".into());
-        }
-        if self.allow_busy_probe && self.client_key_id.is_none() {
-            return Err("忙碌直连兜底探针须绑定 API Key（系统内部通道不支持）".into());
         }
         for (label, ids) in [
             ("监控账号", &self.account_ids),
@@ -655,12 +746,16 @@ impl Registry {
                 && status.action != "disabled"
                 && state.settings.release(now, status) == now
             {
-                let tsc_wake = turn_state.filter(|signal| {
-                    succeeded
-                        && status.turn_state_wake.is_none()
-                        && status.quota_wait.is_none()
-                        && status.turn_state_cooldown_elapsed(now, signal.cooldown_ms())
-                });
+                let tsc_wake = if state.settings.mode.is_probe() {
+                    turn_state.filter(|signal| {
+                        succeeded
+                            && status.turn_state_wake.is_none()
+                            && status.quota_wait.is_none()
+                            && status.turn_state_cooldown_elapsed(now, signal.cooldown_ms())
+                    })
+                } else {
+                    None
+                };
                 if let Some(signal) = tsc_wake {
                     status.request_turn_state_wake(now, signal.clone());
                     changed = true;
@@ -669,7 +764,8 @@ impl Registry {
                 if status.wake_pending || status.turn_state_wake.is_some() {
                     continue;
                 }
-                let quota_wake = state.settings.quota_recheck
+                let quota_wake = state.settings.mode.is_probe()
+                    && state.settings.quota_recheck
                     && status.quota_wait.as_ref().is_some_and(|w| {
                         succeeded && completed > w.since_ms && now >= w.not_before_ms
                     });
@@ -719,6 +815,18 @@ impl Registry {
         Ok(())
     }
 }
+struct ScheduledJob {
+    account_id: String,
+    request_id: String,
+    mode: MonitorMode,
+    model: String,
+    effort: String,
+    question_id: Option<String>,
+    client_key_id: Option<String>,
+    context: RunContext,
+    defer_snapshot: DeferSnapshot,
+    check_active: bool,
+}
 #[derive(Clone)]
 struct DeferSnapshot {
     confirm_due_ms: Option<u64>,
@@ -762,10 +870,7 @@ impl Monitor {
             return None;
         }
         let sample = TurnStateRotationSample::from_payload(payload);
-        let mut map = self
-            .ws_rotation
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.ws_rotation.write().unwrap_or_else(|e| e.into_inner());
         if map.len() >= WS_ROTATION_MAX_ACCOUNTS && !map.contains_key(id) {
             map.retain(|_, w| now.saturating_sub(w.last_seen_ms) < WS_ROTATION_WINDOW_MS);
             if map.len() >= WS_ROTATION_MAX_ACCOUNTS
@@ -845,12 +950,15 @@ impl Monitor {
                     continue;
                 }
                 if !a.wake_pending
-                    && ((s.settings.quota_recheck && a.quota_wait.is_some())
+                    && ((s.settings.mode.is_probe()
+                        && s.settings.quota_recheck
+                        && a.quota_wait.is_some())
                         || (s.settings.idle_backoff && a.idle_deferred_since_ms.is_some()))
                 {
                     ids.insert(id.clone());
                 }
-                if a.active.is_none()
+                if s.settings.mode.is_probe()
+                    && a.active.is_none()
                     && a.confirm_due_ms.is_none()
                     && a.quota_wait.is_none()
                     && a.turn_state_wake.is_none()
@@ -1012,7 +1120,12 @@ impl Monitor {
                     "等待额度恢复".into()
                 }
             } else if status.wake_pending {
-                "等待唤醒探针".into()
+                if state.settings.mode.is_question() {
+                    "等待唤醒巡检"
+                } else {
+                    "等待唤醒探针"
+                }
+                .into()
             } else if status.confirm_due_ms.is_some() {
                 "等待确认复测".into()
             } else if state.settings.idle_backoff && status.idle_level() > 0 {
@@ -1064,6 +1177,21 @@ impl Monitor {
     }
     pub async fn save(&self, host: &HostClient, mut request: Save) -> Result<Value, String> {
         request.settings.validate()?;
+        if request.settings.mode.is_question() {
+            if let Some(qid) = request.settings.question_id.as_deref() {
+                let (custom, _) = store::get::<store::CustomBank>(host, "bank").await?;
+                let exists = crate::questions::builtins()
+                    .into_iter()
+                    .chain(custom.questions)
+                    .any(|q| q.id == qid);
+                if !exists {
+                    return Err("所选题目不存在，请刷新题库".into());
+                }
+            }
+        } else {
+            request.settings.question_id = None;
+            request.settings.effort = None;
+        }
         let dynamic = !request.settings.group_ids.is_empty();
         if dynamic {
             // 客户端看到的只是上次同步快照，不能作为动态任务执行范围
@@ -1107,8 +1235,23 @@ impl Monitor {
                 if &account.account_id != id {
                     return Err("宿主返回的账号与所选账号不匹配".into());
                 }
-                if account.provider_id != "openai" || account.authentication_kind != "oauth" {
-                    return Err("监控仅支持OpenAI OAuth账号".into());
+                if !request
+                    .settings
+                    .allows_account_kind(&account.provider_id, &account.authentication_kind)
+                {
+                    return Err(match request.settings.mode {
+                        MonitorMode::Probe => {
+                            if account.provider_id == "openai"
+                                && account.authentication_kind == "siwc"
+                            {
+                                "门票探针监控仅支持 OpenAI OAuth 账号；SIWC 账号请改用问答巡检模式"
+                            } else {
+                                "监控仅支持OpenAI OAuth账号"
+                            }
+                        }
+                        MonitorMode::Question => "问答巡检仅支持 OpenAI OAuth 或 SIWC 账号",
+                    }
+                    .into());
                 }
                 // 已停用账号在后台执行时会自动跳过，不应在编辑任务时阻塞保存。
                 if info.enabled && account.enabled {
@@ -1162,8 +1305,11 @@ impl Monitor {
         if !closing_legacy {
             state.probe_version = 3;
         }
-        let same_target = state.settings.client_key_id == request.settings.client_key_id
-            && state.settings.model == request.settings.model;
+        let same_target = state.settings.mode == request.settings.mode
+            && state.settings.client_key_id == request.settings.client_key_id
+            && state.settings.model == request.settings.model
+            && state.settings.question_id == request.settings.question_id
+            && state.settings.effective_effort() == request.settings.effective_effort();
         state.settings = request.settings;
         state.group_error = None;
         state.generation = uuid::Uuid::new_v4().to_string();
@@ -1339,6 +1485,9 @@ impl Monitor {
             || state.paused
             || state.group_error.is_some()
             || !state.settings.account_ids.contains(&request.account_id)
+            || !state
+                .settings
+                .allows_account_kind(&identity.provider, &identity.authentication_kind)
             || (context.dynamic && !state.settings.matches_member(identity))
         {
             return Ok(false);
@@ -1440,6 +1589,7 @@ impl Monitor {
             && state.settings.scheduled
             && !state.paused
             && !status.paused
+            && state.settings.mode.as_str() == record.mode
             && state.settings.model == record.model
             && state.settings.client_key_id.as_deref()
                 == record.metrics.get("client_key_id").and_then(Value::as_str);
@@ -1452,6 +1602,15 @@ impl Monitor {
             status.last_turn_state_wake_ms = Some(now);
         }
         status.next_due_ms = now + u64::from(state.settings.interval_minutes) * MINUTE;
+        if record.mode == "question" {
+            record.metrics["monitor"] = json!({
+                "task_id": context.task_id,
+                "task_name": task_name,
+                "mode": "question",
+            });
+            self.persist(host, &registry, version).await?;
+            return Ok(());
+        }
         let policy = state.settings.degradation_policy;
         let threshold = policy.threshold();
         let mut should_disable = false;
@@ -1555,9 +1714,10 @@ impl Monitor {
                 // 整轮只读取一次目录，不在请求期间占用状态锁
                 let Some((revision, result)) = directory.take() else {
                     drop(_guard);
-                    let result = tokio::time::timeout(Duration::from_secs(15), accounts::list(host))
-                        .await
-                        .unwrap_or_else(|_| Err("账号目录读取超时".into()));
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(15), accounts::list(host))
+                            .await
+                            .unwrap_or_else(|_| Err("账号目录读取超时".into()));
                     directory = Some((registry.control_revision, result));
                     continue;
                 };
@@ -1840,13 +2000,17 @@ impl Monitor {
                 active_defer_since_ms: prev_active_defer_since,
                 turn_state_wake: prev_turn_state_wake.clone(),
             };
-            let check_active = should_defer_for_active_traffic(
-                state.settings.allow_busy_probe,
-                state.settings.client_key_id.is_some(),
-                prev_active_defer_since,
-                now,
-            );
-            let busy_fallback = !check_active;
+            let (check_active, busy_fallback) = if state.settings.mode.is_question() {
+                (false, false)
+            } else {
+                let check = should_defer_for_active_traffic(
+                    state.settings.allow_busy_probe,
+                    state.settings.client_key_id.is_some(),
+                    prev_active_defer_since,
+                    now,
+                );
+                (check, !check)
+            };
             let context = RunContext {
                 task_id: task.id.clone(),
                 generation: state.generation.clone(),
@@ -1857,59 +2021,79 @@ impl Monitor {
                 turn_state_wake: prev_turn_state_wake,
                 defer_snapshot: Some(defer_snapshot.clone()),
             };
-            let job = (
-                id,
+            let job = ScheduledJob {
+                account_id: id,
                 request_id,
-                state.settings.model.clone(),
+                mode: state.settings.mode,
+                model: state.settings.model.clone(),
+                effort: state.settings.effective_effort().to_owned(),
+                question_id: state.settings.question_id.clone(),
+                client_key_id: state.settings.client_key_id.clone(),
                 context,
-                state.settings.client_key_id.clone(),
                 defer_snapshot,
                 check_active,
-            );
+            };
             self.persist(host, &registry, version).await?;
             break job;
         };
         // 仅当任务显式开启 allow_busy_probe 且绑定了 API Key，并在途顺延达到上限时，
         // 才跳过 has_active_leases 并回退到本地账号代理直连，避免高吞吐账号被永久饿死；
-        // 默认任务和系统内部通道仍保持宿主独占租约防撞车。
-        if job.6 && accounts::has_active_leases(host, &job.0).await == Some(true) {
+        // 默认任务和系统内部通道仍保持宿主独占租约防撞车。问答巡检走宿主正常并发通道，不在此拦截。
+        if job.check_active
+            && accounts::has_active_leases(host, &job.account_id).await == Some(true)
+        {
             let _guard = self.lock.lock().await;
             let (mut registry, version) = self.load(host).await?;
-            if let Some(task) = registry.tasks.iter_mut().find(|t| t.id == job.3.task_id)
-                && let Some(status) = task.state.accounts.get_mut(&job.0)
-                && status.active.as_ref().is_some_and(|r| r.id == job.1)
+            if let Some(task) = registry
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == job.context.task_id)
+                && let Some(status) = task.state.accounts.get_mut(&job.account_id)
+                && status
+                    .active
+                    .as_ref()
+                    .is_some_and(|r| r.id == job.request_id)
             {
-                status.defer_for_active_traffic(now_ms(), &job.5);
+                status.defer_for_active_traffic(now_ms(), &job.defer_snapshot);
                 self.persist(host, &registry, version).await?;
             }
             return Ok(());
         }
         let request = RunRequest {
-            id: job.1.clone(),
+            id: job.request_id.clone(),
             batch_id: uuid::Uuid::new_v4().to_string(),
-            account_id: job.0.clone(),
-            mode: "probe".into(),
-            model: job.2,
-            effort: "default".into(),
-            client_key_id: job.4,
-            question_id: None,
+            account_id: job.account_id.clone(),
+            mode: job.mode.as_str().into(),
+            model: job.model,
+            effort: job.effort,
+            client_key_id: job.client_key_id,
+            question_id: job.question_id,
             allow_disabled: false,
         };
-        let result = app.run(host, request, 180, Some(job.3.clone()), true).await;
+        let result = app
+            .run(host, request, 180, Some(job.context.clone()), true)
+            .await;
         if let Err(error) = result {
             let _guard = self.lock.lock().await;
             let (mut registry, version) = self.load(host).await?;
-            if let Some(task) = registry.tasks.iter_mut().find(|t| t.id == job.3.task_id) {
+            if let Some(task) = registry
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == job.context.task_id)
+            {
                 let state = &mut task.state;
-                if let Some(status) = state.accounts.get_mut(&job.0)
-                    && status.active.as_ref().is_some_and(|r| r.id == job.1)
+                if let Some(status) = state.accounts.get_mut(&job.account_id)
+                    && status
+                        .active
+                        .as_ref()
+                        .is_some_and(|r| r.id == job.request_id)
                 {
                     status.active = None;
                     status.reset_confirmation();
                     status.last_status = "skipped".into();
                     let finished_ms = now_ms();
                     status.last_checked_ms = Some(finished_ms);
-                    if job.3.turn_state_wake.is_some() {
+                    if job.context.turn_state_wake.is_some() {
                         status.last_turn_state_wake_ms = Some(finished_ms);
                     }
                     state.last_error = Some(bounded_error(error));
@@ -2136,7 +2320,12 @@ mod tests {
             monitor.record_request_telemetry("acct_single", base + i * 1000, true, b"");
         }
         for i in 14..20 {
-            monitor.record_request_telemetry("acct_single", base + i * 1000, true, single_sess_payload);
+            monitor.record_request_telemetry(
+                "acct_single",
+                base + i * 1000,
+                true,
+                single_sess_payload,
+            );
         }
         // Elevated 30% rotation across >=2 sessions (6 rotated out of 20) -> triggers warning
         for i in 0..14 {
@@ -2161,7 +2350,11 @@ mod tests {
         assert_eq!(snap["acct_warn"]["max_session_streak"], 2);
 
         // After 1 hour window expires, stale accounts are pruned and new traffic starts fresh
-        assert!(monitor.ws_rotation_snapshot(base + WS_ROTATION_WINDOW_MS + 30_000).is_empty());
+        assert!(
+            monitor
+                .ws_rotation_snapshot(base + WS_ROTATION_WINDOW_MS + 30_000)
+                .is_empty()
+        );
         let later = base + WS_ROTATION_WINDOW_MS + 40_000;
         monitor.record_request_telemetry("acct_warn", later, true, b"");
         let fresh = monitor.ws_rotation_snapshot(later + 1000);
@@ -2297,6 +2490,213 @@ mod tests {
         }
         assert!(rejected);
     }
+    #[test]
+    fn legacy_settings_deserialize_defaults_to_probe_mode() {
+        let legacy_json = json!({
+            "scheduled": true,
+            "auto_disable": false,
+            "interval_minutes": 30,
+            "model": "gpt-6.1-terra",
+            "client_key_id": "key-1",
+            "account_ids": ["acct-1"]
+        });
+        let settings: Settings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(settings.mode, MonitorMode::Probe);
+        assert!(settings.question_id.is_none());
+        assert!(settings.effort.is_none());
+        assert_eq!(settings.effective_effort(), "default");
+        assert!(settings.validate().is_ok());
+
+        let legacy_task_json = json!({
+            "id": "task-1",
+            "name": "旧监控任务",
+            "state": {
+                "probe_version": 3,
+                "generation": "gen-1",
+                "settings": {
+                    "scheduled": true,
+                    "auto_disable": false,
+                    "interval_minutes": 30,
+                    "model": "gpt-6.1-terra",
+                    "client_key_id": null,
+                    "account_ids": ["acct-1"]
+                },
+                "accounts": {}
+            }
+        });
+        let task: Task = serde_json::from_value(legacy_task_json).unwrap();
+        assert_eq!(task.state.settings.mode, MonitorMode::Probe);
+        assert!(task.state.settings.question_id.is_none());
+    }
+
+    #[test]
+    fn question_mode_validation_and_account_kind_rules() {
+        let mut settings = Settings {
+            scheduled: true,
+            mode: MonitorMode::Question,
+            model: "gpt-5.4".into(),
+            client_key_id: Some("key-1".into()),
+            question_id: Some("candy".into()),
+            effort: Some("medium".into()),
+            account_ids: vec!["siwc-1".into(), "oauth-1".into()],
+            ..Settings::default()
+        };
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_effort(), "medium");
+        assert!(settings.allows_account_kind("openai", "siwc"));
+        assert!(settings.allows_account_kind("openai", "oauth"));
+        assert!(!settings.allows_account_kind("openai", "api_key"));
+        assert!(!settings.allows_account_kind("anthropic", "siwc"));
+
+        // 缺少 Key / 题目 / 无效思考强度 / 不支持的探针专有开关均拒绝
+        let mut missing_key = settings.clone();
+        missing_key.client_key_id = None;
+        assert!(missing_key.validate().is_err());
+
+        let mut missing_question = settings.clone();
+        missing_question.question_id = None;
+        assert!(missing_question.validate().is_err());
+
+        let mut bad_effort = settings.clone();
+        bad_effort.effort = Some("extreme".into());
+        assert!(bad_effort.validate().is_err());
+
+        let mut with_auto_disable = settings.clone();
+        with_auto_disable.auto_disable = true;
+        assert!(with_auto_disable.validate().is_err());
+
+        let mut with_busy_probe = settings.clone();
+        with_busy_probe.allow_busy_probe = true;
+        assert!(with_busy_probe.validate().is_err());
+
+        let mut with_quota_recheck = settings.clone();
+        with_quota_recheck.quota_recheck = true;
+        assert!(with_quota_recheck.validate().is_err());
+
+        // 未指定 effort 时有效值为 default
+        settings.effort = None;
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_effort(), "default");
+
+        // probe 模式不接受 SIWC、题目或非默认思考强度
+        let mut probe = Settings {
+            scheduled: true,
+            mode: MonitorMode::Probe,
+            model: "gpt-6.1-terra".into(),
+            account_ids: vec!["oauth-1".into()],
+            ..Settings::default()
+        };
+        assert!(probe.allows_account_kind("openai", "oauth"));
+        assert!(!probe.allows_account_kind("openai", "siwc"));
+        probe.question_id = Some("candy".into());
+        assert!(probe.validate().is_err());
+        probe.question_id = None;
+        probe.effort = Some("high".into());
+        assert!(probe.validate().is_err());
+    }
+
+    #[test]
+    fn question_mode_skips_passive_turn_state_wakeups_while_keeping_idle_wakeup() {
+        let now = 10_000_000;
+        let mut q_state = State {
+            settings: Settings {
+                scheduled: true,
+                mode: MonitorMode::Question,
+                model: "gpt-5.4".into(),
+                client_key_id: Some("key-1".into()),
+                question_id: Some("candy".into()),
+                account_ids: vec!["acct-siwc".into()],
+                idle_backoff: true,
+                ..Settings::default()
+            },
+            ..State::default()
+        };
+        q_state.accounts.insert(
+            "acct-siwc".into(),
+            AccountState {
+                next_due_ms: now + 30 * MINUTE,
+                idle_deferred_since_ms: Some(now - 5 * MINUTE),
+                idle_backoff_level: 1,
+                ..AccountState::default()
+            },
+        );
+        let mut p_state = State {
+            settings: Settings {
+                scheduled: true,
+                mode: MonitorMode::Probe,
+                model: "gpt-6.1-terra".into(),
+                account_ids: vec!["acct-oauth".into()],
+                ..Settings::default()
+            },
+            ..State::default()
+        };
+        p_state.accounts.insert(
+            "acct-oauth".into(),
+            AccountState {
+                next_due_ms: now + 30 * MINUTE,
+                ..AccountState::default()
+            },
+        );
+        let mut registry = Registry {
+            tasks_version: 1,
+            tasks: vec![
+                Task {
+                    id: "t-q".into(),
+                    name: "SIWC 问答巡检".into(),
+                    state: q_state,
+                },
+                Task {
+                    id: "t-p".into(),
+                    name: "OAuth 门票探针".into(),
+                    state: p_state,
+                },
+            ],
+            control_revision: 1,
+        };
+        let monitor = Monitor::default();
+        monitor.index_waiting(&registry);
+        {
+            let tsc = monitor.turn_state_accounts.read().unwrap();
+            let tsc_map = tsc.as_ref().unwrap();
+            assert!(!tsc_map.contains_key("acct-siwc"));
+            assert!(tsc_map.contains_key("acct-oauth"));
+        }
+
+        let signal = TurnStateWake {
+            transport: "http_sse".into(),
+            distinct_sessions: 1,
+            distinct_tokens: 1,
+            session_streak: 0,
+        };
+        // 对问答巡检任务：忽略 turnStateCheck，但空闲退避唤醒仍正常工作
+        assert!(registry.request_wake("acct-siwc", now - 1000, true, now, Some(&signal)));
+        let siwc_status = &registry.tasks[0].state.accounts["acct-siwc"];
+        assert!(siwc_status.turn_state_wake.is_none());
+        assert!(siwc_status.wake_pending);
+
+        // 若无 idle_backoff，即使传入 turnStateCheck 也不唤醒问答巡检任务
+        registry.tasks[0].state.settings.idle_backoff = false;
+        let siwc_status = registry.tasks[0]
+            .state
+            .accounts
+            .get_mut("acct-siwc")
+            .unwrap();
+        siwc_status.wake_pending = false;
+        assert!(!registry.request_wake("acct-siwc", now, true, now, Some(&signal)));
+        assert!(
+            registry.tasks[0].state.accounts["acct-siwc"]
+                .turn_state_wake
+                .is_none()
+        );
+
+        // 探针模式任务仍正常响应 turnStateCheck 唤醒
+        assert!(registry.request_wake("acct-oauth", now, true, now, Some(&signal)));
+        assert_eq!(
+            registry.tasks[1].state.accounts["acct-oauth"].turn_state_wake,
+            Some(signal)
+        );
+    }
+
     #[test]
     fn settings_opt_in_and_quota_survives_days() {
         let mut settings = Settings::default();

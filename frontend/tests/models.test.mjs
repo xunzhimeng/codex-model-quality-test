@@ -153,3 +153,33 @@ test('刷新及切换模式不替换失效 Key，明确选择内部后刷新和�
   assert.equal(app.model.value, 'original')
   assert.equal(app.validModel.value, true)
 })
+
+test('手动测试中选中 SIWC 账号时仅允许题目测试，取消 SIWC 后可切回探针', async () => {
+  requestModels = async (path) => {
+    if (path === 'catalog') return {
+      keys: [all],
+      accounts: [
+        { id: 'oauth-1', name: 'OAuth号', provider: 'openai', authentication_kind: 'oauth', enabled: true, probe_supported: true, question_supported: true, groups: [] },
+        { id: 'siwc-1', name: 'SIWC号', provider: 'openai', authentication_kind: 'siwc', enabled: true, probe_supported: false, question_supported: true, groups: [] },
+      ],
+      questions: [{ id: 'candy', title: '糖果' }],
+      version: 'v1',
+    }
+    if (path === 'history') return { records: [] }
+    if (path === 'hidden-accounts') return { ids: [] }
+    if (path === 'models') return { models: ['gpt-5.4'] }
+    if (path === 'run') return { record: { id: 'r1', status: 'correct' } }
+  }
+  const app = App.setup({}, { expose() {} })
+  await app.reload()
+  app.navigate('new')
+  assert.equal(app.hasSiwcAccounts.value, true)
+  app.changeMode('question')
+  app.selectedAccounts.value = ['oauth-1', 'siwc-1']
+  assert.equal(app.selectedHasSiwc.value, true)
+  assert.deepEqual(app.selectedSiwcIds.value, ['siwc-1'])
+  app.switchToProbeWithoutSiwc()
+  assert.equal(app.mode.value, 'probe')
+  assert.deepEqual(app.selectedAccounts.value, ['oauth-1'])
+  assert.equal(app.selectedHasSiwc.value, false)
+})

@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 impl Settings {
     pub(super) fn matches_member(&self, info: &AccountInfo) -> bool {
         info.enabled
-            && info.provider == "openai"
-            && info.authentication_kind == "oauth"
+            && self.allows_account_kind(&info.provider, &info.authentication_kind)
             && !self.excluded_account_ids.contains(&info.id)
             && info
                 .groups
@@ -196,20 +195,74 @@ mod tests {
     use super::*;
     use crate::monitor::{AccountState, ActiveRun, Task};
 
-    fn make_account(id: &str, group_id: &str) -> AccountInfo {
+    fn make_account_kind(id: &str, group_id: &str, provider: &str, kind: &str) -> AccountInfo {
         serde_json::from_value(serde_json::json!({
             "id": id,
             "name": id,
             "email": null,
             "notes": null,
             "enabled": true,
-            "provider": "openai",
-            "authenticationKind": "oauth",
+            "provider": provider,
+            "authenticationKind": kind,
             "groups": [{ "id": group_id, "name": group_id, "enabled": true }],
             "modelAccess": { "mode": "all", "models": [] },
             "outboundProxyEndpoint": null
         }))
         .unwrap()
+    }
+
+    fn make_account(id: &str, group_id: &str) -> AccountInfo {
+        make_account_kind(id, group_id, "openai", "oauth")
+    }
+
+    #[test]
+    fn group_member_filtering_respects_probe_vs_question_mode_for_siwc() {
+        let mut directory = BTreeMap::new();
+        directory.insert(
+            "acct-oauth".into(),
+            make_account_kind("acct-oauth", "grp-1", "openai", "oauth"),
+        );
+        directory.insert(
+            "acct-siwc".into(),
+            make_account_kind("acct-siwc", "grp-1", "openai", "siwc"),
+        );
+        directory.insert(
+            "acct-apikey".into(),
+            make_account_kind("acct-apikey", "grp-1", "openai", "api_key"),
+        );
+        directory.insert(
+            "acct-other".into(),
+            make_account_kind("acct-other", "grp-1", "anthropic", "siwc"),
+        );
+
+        let probe_settings = Settings {
+            mode: crate::monitor::MonitorMode::Probe,
+            group_ids: vec!["grp-1".into()],
+            ..Settings::default()
+        };
+        assert_eq!(
+            probe_settings.resolve_members(&directory).unwrap(),
+            vec!["acct-oauth".to_string()]
+        );
+
+        let question_settings = Settings {
+            mode: crate::monitor::MonitorMode::Question,
+            group_ids: vec!["grp-1".into()],
+            ..Settings::default()
+        };
+        assert_eq!(
+            question_settings.resolve_members(&directory).unwrap(),
+            vec!["acct-oauth".to_string(), "acct-siwc".to_string()]
+        );
+
+        let excluded_siwc = Settings {
+            excluded_account_ids: vec!["acct-siwc".into()],
+            ..question_settings
+        };
+        assert_eq!(
+            excluded_siwc.resolve_members(&directory).unwrap(),
+            vec!["acct-oauth".to_string()]
+        );
     }
 
     #[test]

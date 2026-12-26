@@ -112,3 +112,27 @@ test('数千个账号仅渲染首屏分页，批量选择覆盖全部匹配账�
   const options = accountOptions(accounts, new Set(), 'probe')
   assert.equal(updateSelection(new Set(), filterOptions(options, 'user', ''), true, 'probe').length, 3000)
 })
+
+test('SIWC 账号显示独立徽章，在探针与门票监控禁用，在题目与问答巡检可用', async () => {
+  const oauth = account('acct-oauth', { name: 'OAuth号', authentication_kind: 'oauth', probe_supported: true, question_supported: true })
+  const siwc = account('acct-siwc', { name: 'SIWC号', authentication_kind: 'siwc', probe_supported: false, question_supported: true })
+  const apiKey = account('acct-key', { name: 'Key号', authentication_kind: 'api_key', probe_supported: false, question_supported: false })
+  const accounts = [oauth, siwc, apiKey]
+
+  const probeHtml = await renderToString(createSSRApp(AccountPicker, { accounts, mode: 'probe', modelValue: [] }))
+  assert.match(probeHtml, /auth-oauth">OAuth</)
+  assert.match(probeHtml, /auth-siwc">SIWC</)
+  assert.match(probeHtml, /SIWC 走官方 Responses API/)
+  assert.deepEqual(updateSelection(new Set(), accountOptions(accounts, new Set(), 'probe'), true, 'probe'), ['acct-oauth'])
+
+  const monitorProbeHtml = await renderToString(createSSRApp(AccountPicker, { accounts, mode: 'monitor', modelValue: [] }))
+  assert.match(monitorProbeHtml, /auth-siwc">SIWC</)
+  assert.match(monitorProbeHtml, /门票探针仅支持 OAuth/)
+  assert.deepEqual(updateSelection(new Set(), accountOptions(accounts, new Set(), 'monitor'), true, 'monitor'), ['acct-oauth'])
+
+  const monitorQuestionHtml = await renderToString(createSSRApp(AccountPicker, { accounts, mode: 'monitor_question', modelValue: [] }))
+  assert.match(monitorQuestionHtml, /auth-siwc">SIWC</)
+  assert.doesNotMatch(monitorQuestionHtml, /服务器直连|账号代理/)
+  assert.deepEqual(updateSelection(new Set(), accountOptions(accounts, new Set(), 'monitor_question'), true, 'monitor_question'), ['acct-oauth', 'acct-siwc'])
+  assert.deepEqual(updateSelection(new Set(), accountOptions(accounts, new Set(), 'question'), true, 'question'), ['acct-oauth', 'acct-siwc', 'acct-key'])
+})
