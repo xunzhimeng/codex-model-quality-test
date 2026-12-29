@@ -142,9 +142,10 @@ impl Registry {
         &mut self,
         directory: Result<&BTreeMap<String, AccountInfo>, &String>,
         now: u64,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         if let Ok(accounts) = directory {
-            self.prune_deleted(accounts);
+            changed |= self.prune_deleted(accounts);
         }
         for index in 0..self.tasks.len() {
             let state = &mut self.tasks[index].state;
@@ -157,17 +158,24 @@ impl Registry {
             let members = match result {
                 Ok(ids) => ids,
                 Err(error) => {
-                    state.group_error = Some(bounded_error(error));
+                    let next_error = Some(bounded_error(error));
+                    if state.group_error != next_error {
+                        state.group_error = next_error;
+                        changed = true;
+                    }
                     for status in state.accounts.values_mut() {
-                        status.reset_confirmation();
+                        changed |= status.reset_confirmation();
                     }
                     continue;
                 }
             };
-            state.group_error = None;
+            if state.group_error.take().is_some() {
+                changed = true;
+            }
             if members == state.settings.account_ids {
                 continue;
             }
+            changed = true;
             // 先检查新增成员的最坏写回容量，不能让单个分组增长阻断其他任务
             let grows = members
                 .iter()
@@ -187,6 +195,7 @@ impl Registry {
                 self.control_revision = self.control_revision.saturating_add(1);
             }
         }
+        changed
     }
 }
 
@@ -334,7 +343,13 @@ mod tests {
         assert!(!registry.prune_deleted(&BTreeMap::new()));
         assert!(registry.tasks[0].state.accounts.contains_key("deleted-01"));
 
-        registry.sync_groups(Ok(&directory), 10_000);
+        assert!(registry.sync_groups(Ok(&directory), 10_000));
+        // 目录未变化时再次同步应判定无变更，避免空闲轮次重复落盘
+        assert!(!registry.sync_groups(Ok(&directory), 40_000));
+        let err = "宿主账号接口返回HTTP 408".to_owned();
+        assert!(registry.sync_groups(Err(&err), 70_000));
+        assert!(!registry.sync_groups(Err(&err), 100_000));
+        assert!(registry.sync_groups(Ok(&directory), 130_000));
         let after = &registry.tasks[0].state;
         assert_eq!(after.group_error, None);
         assert!(!after.accounts.contains_key("deleted-00"));

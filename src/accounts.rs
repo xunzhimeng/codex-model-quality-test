@@ -8,7 +8,11 @@ use gateway_plugin_sdk::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 pub struct AccountInfo {
@@ -67,6 +71,29 @@ struct Envelope<T> {
 
 const HOST_ADMIN_TIMEOUT_MS: u64 = 12_000;
 const HOST_ADMIN_GET_RETRY_DELAY_MS: u64 = 300;
+// 优先请求轻量化账号目录（跳过用量窗口聚合）；遇到不支持该参数的旧宿主（HTTP 400）自动回退
+static INCLUDE_USAGE_PARAM_SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+fn accounts_page_uri(page: u32, skip_usage: bool) -> String {
+    if skip_usage {
+        format!("/api/admin/accounts?page={page}&pageSize=100&includeUsage=false")
+    } else {
+        format!("/api/admin/accounts?page={page}&pageSize=100")
+    }
+}
+
+async fn accounts_page(host: &HostClient, page: u32) -> Result<Page, String> {
+    if INCLUDE_USAGE_PARAM_SUPPORTED.load(Ordering::Relaxed) {
+        match admin::<Page>(host, accounts_page_uri(page, true), None).await {
+            Ok(data) => return Ok(data),
+            Err(error) if error == "宿主账号接口返回HTTP 400" => {
+                INCLUDE_USAGE_PARAM_SUPPORTED.store(false, Ordering::Relaxed);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    admin(host, accounts_page_uri(page, false), None).await
+}
 
 fn should_retry_admin_status(status: u16, is_read_only: bool) -> bool {
     is_read_only && status == 408
@@ -233,12 +260,7 @@ pub async fn groups(host: &HostClient) -> Result<Vec<GroupRef>, String> {
 pub async fn list(host: &HostClient) -> Result<BTreeMap<String, AccountInfo>, String> {
     let mut accounts = BTreeMap::new();
     for page in 1..=50 {
-        let data: Page = admin(
-            host,
-            format!("/api/admin/accounts?page={page}&pageSize=100"),
-            None,
-        )
-        .await?;
+        let data = accounts_page(host, page).await?;
         for account in data.items {
             accounts.insert(account.id.clone(), account);
         }
@@ -252,12 +274,7 @@ pub async fn list(host: &HostClient) -> Result<BTreeMap<String, AccountInfo>, St
 pub async fn get(host: &HostClient, id: &str) -> Result<AccountInfo, String> {
     // 账号列表无按ID过滤合同；逐页精确匹配，不误用上游accountId或凭据详情接口。
     for page in 1..=50 {
-        let data: Page = admin(
-            host,
-            format!("/api/admin/accounts?page={page}&pageSize=100"),
-            None,
-        )
-        .await?;
+        let data = accounts_page(host, page).await?;
         if let Some(account) = data.items.into_iter().find(|a| a.id == id) {
             return Ok(account);
         }
@@ -422,5 +439,13 @@ mod tests {
         assert!(!should_retry_admin_status(408, false));
         assert!(!should_retry_admin_status(404, true));
         assert!(!should_retry_admin_status(500, true));
+        assert_eq!(
+            accounts_page_uri(2, true),
+            "/api/admin/accounts?page=2&pageSize=100&includeUsage=false"
+        );
+        assert_eq!(
+            accounts_page_uri(2, false),
+            "/api/admin/accounts?page=2&pageSize=100"
+        );
     }
 }

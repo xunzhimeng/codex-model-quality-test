@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -35,6 +39,10 @@ const WS_ROTATION_WARN_MIN_SESSIONS: u64 = 2;
 const WS_ROTATION_MAX_ACCOUNTS: usize = 512;
 const HTTP_ROTATION_WAKE_COOLDOWN_MS: u64 = 15 * MINUTE;
 const WS_ROTATION_WAKE_COOLDOWN_MS: u64 = 30 * MINUTE;
+const DIRECTORY_CACHE_TTL_MS: u64 = 3 * MINUTE;
+const DIRECTORY_FAILURE_BACKOFF_INITIAL_MS: u64 = MINUTE;
+const DIRECTORY_FAILURE_BACKOFF_MAX_MS: u64 = 5 * MINUTE;
+const PERSIST_TICK_HEARTBEAT_MS: u64 = 10 * MINUTE;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WsRotationWindow {
@@ -80,36 +88,72 @@ impl WsRotationWindow {
     }
 }
 
-struct TurnStateRotationSample {
+#[derive(Deserialize)]
+struct TurnStatePayloadEnvelope<'a> {
+    #[serde(rename = "turnStateCheck", borrow)]
+    turn_state_check: Option<TurnStateCheckFields<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TurnStateCheckFields<'a> {
+    status: Option<&'a str>,
+    transport: Option<&'a str>,
+    #[serde(rename = "distinctSessions")]
+    distinct_sessions: Option<u64>,
+    #[serde(rename = "distinctTokens")]
+    distinct_tokens: Option<u64>,
+    #[serde(rename = "sessionStreak")]
+    session_streak: Option<u64>,
+}
+
+struct ParsedTurnState {
     transport: String,
-    distinct_sessions: u64,
+    distinct_sessions: Option<u64>,
+    distinct_tokens: Option<u64>,
     session_streak: u64,
 }
 
-impl TurnStateRotationSample {
+impl ParsedTurnState {
     fn from_payload(payload: &[u8]) -> Option<Self> {
         if payload.is_empty() || payload.len() > 4096 {
             return None;
         }
-        let parsed: Value = serde_json::from_slice(payload).ok()?;
-        let check = parsed.get("turnStateCheck")?.as_object()?;
-        if check.get("status").and_then(Value::as_str) != Some("rotated") {
+        // 绝大多数正常请求载荷不含 turnStateCheck，快速字节预筛跳过 JSON 解析
+        if !payload.windows(14).any(|w| w == b"turnStateCheck") && !payload.contains(&b'\\') {
             return None;
         }
-        let transport = check.get("transport").and_then(Value::as_str)?;
-        if !matches!(transport, "http_sse" | "websocket") {
+        let envelope: TurnStatePayloadEnvelope<'_> = serde_json::from_slice(payload).ok()?;
+        let check = envelope.turn_state_check?;
+        if check.status != Some("rotated") {
             return None;
         }
+        let transport = check.transport?;
         Some(Self {
             transport: transport.to_owned(),
-            distinct_sessions: check
-                .get("distinctSessions")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            session_streak: check
-                .get("sessionStreak")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            distinct_sessions: check.distinct_sessions,
+            distinct_tokens: check.distinct_tokens,
+            session_streak: check.session_streak.unwrap_or(0),
+        })
+    }
+
+    fn into_wake(self, window: Option<&WsRotationWindow>) -> Option<TurnStateWake> {
+        let distinct_sessions = self.distinct_sessions?;
+        let distinct_tokens = self.distinct_tokens.unwrap_or(distinct_sessions);
+        let session_streak = self.session_streak;
+        let triggers = match self.transport.as_str() {
+            "http_sse" => distinct_sessions >= 1,
+            "websocket" => {
+                distinct_sessions >= WS_ROTATION_MIN_DISTINCT_SESSIONS
+                    || (session_streak >= WS_ROTATION_MIN_SESSION_STREAK
+                        && window.is_none_or(WsRotationWindow::wake_ratio_exceeded))
+            }
+            _ => false,
+        };
+        triggers.then_some(TurnStateWake {
+            transport: self.transport,
+            distinct_sessions,
+            distinct_tokens,
+            session_streak,
         })
     }
 }
@@ -134,43 +178,12 @@ impl TurnStateWake {
         Self::from_payload_with_window(payload, None)
     }
 
+    #[cfg(test)]
     pub fn from_payload_with_window(
         payload: &[u8],
         window: Option<&WsRotationWindow>,
     ) -> Option<Self> {
-        if payload.is_empty() || payload.len() > 4096 {
-            return None;
-        }
-        let parsed: Value = serde_json::from_slice(payload).ok()?;
-        let check = parsed.get("turnStateCheck")?.as_object()?;
-        if check.get("status").and_then(Value::as_str) != Some("rotated") {
-            return None;
-        }
-        let transport = check.get("transport").and_then(Value::as_str)?;
-        let distinct_sessions = check.get("distinctSessions").and_then(Value::as_u64)?;
-        let distinct_tokens = check
-            .get("distinctTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(distinct_sessions);
-        let session_streak = check
-            .get("sessionStreak")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let triggers = match transport {
-            "http_sse" => distinct_sessions >= 1,
-            "websocket" => {
-                distinct_sessions >= WS_ROTATION_MIN_DISTINCT_SESSIONS
-                    || (session_streak >= WS_ROTATION_MIN_SESSION_STREAK
-                        && window.is_none_or(WsRotationWindow::wake_ratio_exceeded))
-            }
-            _ => false,
-        };
-        triggers.then(|| Self {
-            transport: transport.to_owned(),
-            distinct_sessions,
-            distinct_tokens,
-            session_streak,
-        })
+        ParsedTurnState::from_payload(payload)?.into_wake(window)
     }
 
     pub(crate) fn cooldown_ms(&self) -> u64 {
@@ -558,10 +571,14 @@ impl AccountState {
             0
         }
     }
-    fn reset_idle_backoff(&mut self) {
+    fn reset_idle_backoff(&mut self) -> bool {
+        let changed = self.idle_deferred_since_ms.is_some()
+            || self.idle_backoff_level != 0
+            || self.wake_pending;
         self.idle_deferred_since_ms = None;
         self.idle_backoff_level = 0;
         self.wake_pending = false;
+        changed
     }
     fn schedule_regular(&mut self, now: u64, interval_minutes: u32) {
         // 同一检测目标保存、继续或重新入组时，保留额度重置时间和上游要求的最早复测时间
@@ -591,12 +608,17 @@ impl AccountState {
         self.last_turn_state_wake_ms
             .is_none_or(|last| now.saturating_sub(last) >= cooldown_ms)
     }
-    fn reset_confirmation(&mut self) {
+    fn reset_confirmation(&mut self) -> bool {
+        let mut changed = self.streak != 0 || self.confirm_due_ms.is_some();
         self.streak = 0;
         self.confirm_due_ms = None;
-        if let Some(active) = &mut self.active {
+        if let Some(active) = &mut self.active
+            && active.valid
+        {
             active.valid = false;
+            changed = true;
         }
+        changed
     }
     fn defer_for_active_traffic(&mut self, now: u64, snap: &DeferSnapshot) {
         let defer_until = now.saturating_add(ACTIVE_TRAFFIC_DEFER_MS);
@@ -848,6 +870,85 @@ pub struct RunContext {
     pub turn_state_wake: Option<TurnStateWake>,
     defer_snapshot: Option<DeferSnapshot>,
 }
+type DirectoryFetchResult = (
+    u64,
+    Result<Arc<BTreeMap<String, accounts::AccountInfo>>, String>,
+);
+
+#[derive(Default)]
+struct DirectoryCache {
+    entries: Option<Arc<BTreeMap<String, accounts::AccountInfo>>>,
+    fetched_at_ms: u64,
+    consecutive_failures: u32,
+    next_retry_after_ms: u64,
+    last_error: Option<String>,
+    control_revision: Option<u64>,
+}
+
+enum CachedDirectoryLookup {
+    Hit(Result<Arc<BTreeMap<String, accounts::AccountInfo>>, String>),
+    Miss,
+}
+
+impl DirectoryCache {
+    fn lookup(
+        &self,
+        now: u64,
+        control_revision: u64,
+        has_group_error: bool,
+    ) -> CachedDirectoryLookup {
+        if self.control_revision != Some(control_revision) {
+            return CachedDirectoryLookup::Miss;
+        }
+        if !has_group_error
+            && let Some(entries) = &self.entries
+            && now.saturating_sub(self.fetched_at_ms) < DIRECTORY_CACHE_TTL_MS
+        {
+            return CachedDirectoryLookup::Hit(Ok(Arc::clone(entries)));
+        }
+        if now < self.next_retry_after_ms
+            && let Some(error) = &self.last_error
+        {
+            return CachedDirectoryLookup::Hit(Err(error.clone()));
+        }
+        CachedDirectoryLookup::Miss
+    }
+
+    fn record_success(
+        &mut self,
+        entries: Arc<BTreeMap<String, accounts::AccountInfo>>,
+        now: u64,
+        control_revision: u64,
+    ) {
+        self.entries = Some(entries);
+        self.fetched_at_ms = now;
+        self.consecutive_failures = 0;
+        self.next_retry_after_ms = 0;
+        self.last_error = None;
+        self.control_revision = Some(control_revision);
+    }
+
+    fn record_failure(&mut self, error: String, now: u64, control_revision: u64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.saturating_sub(1).min(3);
+        let backoff = DIRECTORY_FAILURE_BACKOFF_INITIAL_MS
+            .saturating_mul(1u64 << shift)
+            .min(DIRECTORY_FAILURE_BACKOFF_MAX_MS);
+        self.next_retry_after_ms = now.saturating_add(backoff);
+        self.last_error = Some(error);
+        self.control_revision = Some(control_revision);
+    }
+
+    fn invalidate(&mut self) {
+        self.entries = None;
+        self.fetched_at_ms = 0;
+        self.consecutive_failures = 0;
+        self.next_retry_after_ms = 0;
+        self.last_error = None;
+        self.control_revision = None;
+    }
+}
+
 #[derive(Default)]
 pub struct Monitor {
     lock: Mutex<()>,
@@ -857,19 +958,18 @@ pub struct Monitor {
     turn_state_accounts: std::sync::RwLock<Option<BTreeMap<String, Option<u64>>>>,
     // 1 小时内存滑动窗口，记录各账号成功请求与被动 turnStateCheck 换票占比（不占用持久化 60KiB 预算）
     ws_rotation: std::sync::RwLock<BTreeMap<String, WsRotationWindow>>,
+    // 内存缓存账号目录与失败退避，避免每 30 秒轮询 /api/admin/accounts
+    directory_cache: std::sync::RwLock<DirectoryCache>,
+    // 内存保存最近一次 30 秒心跳，避免空闲轮次无条件写盘
+    last_tick_ms: AtomicU64,
 }
 impl Monitor {
-    pub fn record_request_telemetry(
+    fn record_parsed_telemetry(
         &self,
         id: &str,
         now: u64,
-        succeeded: bool,
-        payload: &[u8],
-    ) -> Option<WsRotationWindow> {
-        if !succeeded || id.is_empty() {
-            return None;
-        }
-        let sample = TurnStateRotationSample::from_payload(payload);
+        sample: Option<&ParsedTurnState>,
+    ) -> WsRotationWindow {
         let mut map = self.ws_rotation.write().unwrap_or_else(|e| e.into_inner());
         if map.len() >= WS_ROTATION_MAX_ACCOUNTS && !map.contains_key(id) {
             map.retain(|_, w| now.saturating_sub(w.last_seen_ms) < WS_ROTATION_WINDOW_MS);
@@ -899,14 +999,47 @@ impl Monitor {
         entry.last_seen_ms = now;
         entry.total_requests = entry.total_requests.saturating_add(1);
         if let Some(s) = sample
-            && (s.transport == "websocket" || s.transport == "http_sse")
+            && matches!(s.transport.as_str(), "websocket" | "http_sse")
         {
             entry.rotated_requests = entry.rotated_requests.saturating_add(1);
-            entry.max_distinct_sessions = entry.max_distinct_sessions.max(s.distinct_sessions);
+            entry.max_distinct_sessions = entry
+                .max_distinct_sessions
+                .max(s.distinct_sessions.unwrap_or(0));
             entry.max_session_streak = entry.max_session_streak.max(s.session_streak);
             entry.last_rotated_ms = Some(now);
         }
-        Some(entry.clone())
+        entry.clone()
+    }
+
+    /// 单次解析 RequestCompleted 载荷，同时更新换票遥测并计算是否触发被动换票唤醒
+    pub fn observe_request_completed(
+        &self,
+        id: &str,
+        now: u64,
+        succeeded: bool,
+        payload: &[u8],
+    ) -> Option<TurnStateWake> {
+        if !succeeded || id.is_empty() {
+            return None;
+        }
+        let parsed = ParsedTurnState::from_payload(payload);
+        let window = self.record_parsed_telemetry(id, now, parsed.as_ref());
+        parsed?.into_wake(Some(&window))
+    }
+
+    #[cfg(test)]
+    pub fn record_request_telemetry(
+        &self,
+        id: &str,
+        now: u64,
+        succeeded: bool,
+        payload: &[u8],
+    ) -> Option<WsRotationWindow> {
+        if !succeeded || id.is_empty() {
+            return None;
+        }
+        let parsed = ParsedTurnState::from_payload(payload);
+        Some(self.record_parsed_telemetry(id, now, parsed.as_ref()))
     }
 
     pub fn ws_rotation_snapshot(&self, now: u64) -> BTreeMap<String, Value> {
@@ -995,23 +1128,31 @@ impl Monitor {
         self.index_waiting(registry);
         Ok(())
     }
-    pub async fn wake(
+    fn live_last_tick_ms(&self) -> Option<u64> {
+        let value = self.last_tick_ms.load(Ordering::Relaxed);
+        (value > 0).then_some(value)
+    }
+
+    fn invalidate_directory_cache(&self) {
+        self.directory_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
+    }
+
+    fn event_passes_filter(
         &self,
-        app: &App,
-        host: &HostClient,
         id: &str,
-        completed: u64,
-        succeeded: bool,
-        turn_state: Option<TurnStateWake>,
-    ) -> Result<(), String> {
+        now: u64,
+        turn_state: Option<&TurnStateWake>,
+    ) -> (bool, bool) {
         let normal_eligible = self
             .wake_accounts
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_none_or(|ids| ids.contains(id));
-        let now = now_ms();
-        let tsc_eligible = turn_state.as_ref().is_some_and(|signal| {
+        let tsc_eligible = turn_state.is_some_and(|signal| {
             self.turn_state_accounts
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1022,6 +1163,21 @@ impl Monitor {
                     })
                 })
         });
+        (normal_eligible, tsc_eligible)
+    }
+
+    pub async fn wake(
+        &self,
+        app: &App,
+        host: &HostClient,
+        id: &str,
+        completed: u64,
+        succeeded: bool,
+        turn_state: Option<TurnStateWake>,
+    ) -> Result<(), String> {
+        let now = now_ms();
+        let (normal_eligible, tsc_eligible) =
+            self.event_passes_filter(id, now, turn_state.as_ref());
         if !normal_eligible && !tsc_eligible {
             return Ok(());
         }
@@ -1081,8 +1237,11 @@ impl Monitor {
         self.persist(host, &registry, version).await?;
         store::get(host, "monitor").await
     }
-    fn task_snapshot(task: &Task, now: u64) -> Value {
+    fn task_snapshot(task: &Task, now: u64, live_last_tick_ms: Option<u64>) -> Value {
         let mut state = task.state.clone();
+        if let Some(live) = live_last_tick_ms {
+            state.last_tick_ms = Some(state.last_tick_ms.map_or(live, |stored| stored.max(live)));
+        }
         let mut total = 0_u64;
         let mut today = 0_u64;
         let mut availability = BTreeMap::new();
@@ -1150,11 +1309,12 @@ impl Monitor {
         let (registry, version) = self.load(host).await?;
         let now = now_ms();
         let (history, _) = store::get::<crate::store::History>(host, "history").await?;
+        let live_last_tick = self.live_last_tick_ms();
         let tasks: Vec<_> = registry
             .tasks
             .iter()
             .map(|task| {
-                let mut snapshot = Self::task_snapshot(task, now);
+                let mut snapshot = Self::task_snapshot(task, now, live_last_tick);
                 // 结果详情由历史唯一持有，监控只按凭证投影，避免额外持久化和容量膨胀。
                 for (id, status) in &task.state.accounts {
                     if let Some(record) = history.records.iter().find(|r| {
@@ -1197,6 +1357,7 @@ impl Monitor {
             // 客户端看到的只是上次同步快照，不能作为动态任务执行范围
             request.settings.account_ids.clear();
         }
+        let mut fetched_directory = None;
         if request.settings.scheduled {
             let scope = crate::key_scope::Scope::load(
                 host,
@@ -1258,6 +1419,7 @@ impl Monitor {
                     scope.check_account(info)?;
                 }
             }
+            fetched_directory = Some((Arc::new(info_map), now_ms()));
         }
         if request.name.trim().is_empty()
             || request.name.len() > 120
@@ -1343,6 +1505,14 @@ impl Monitor {
             return Err(error);
         }
         self.persist(host, &registry, version).await?;
+        if let Some((entries, fetched_at)) = fetched_directory {
+            self.directory_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_success(entries, fetched_at, registry.control_revision);
+        } else {
+            self.invalidate_directory_cache();
+        }
         drop(_guard);
         self.snapshot(host).await
     }
@@ -1402,6 +1572,7 @@ impl Monitor {
         registry.tasks.remove(index);
         registry.control_revision = registry.control_revision.saturating_add(1);
         self.persist(host, &registry, version).await?;
+        self.invalidate_directory_cache();
         drop(guard);
         self.snapshot(host).await
     }
@@ -1463,6 +1634,7 @@ impl Monitor {
             registry.validate_capacity()?;
         }
         self.persist(host, &registry, version).await?;
+        self.invalidate_directory_cache();
         drop(_guard);
         self.snapshot(host).await
     }
@@ -1694,16 +1866,26 @@ impl Monitor {
             BTreeMap::new();
         let mut did_usage_phase = false;
         let mut usage_end = 0;
-        let mut directory = None;
+        let mut directory: Option<DirectoryFetchResult> = None;
         let job = loop {
             let _guard = self.lock.lock().await;
-            let (mut registry, version) = self.load(host).await?;
             let now = now_ms();
+            // 冷启动并发事件二次校验：首个获取锁的事件建立索引后，后续无关事件直接跳过状态读取
+            if let Some((id, _, _, ref turn_state)) = event {
+                let (normal_eligible, tsc_eligible) =
+                    self.event_passes_filter(id, now, turn_state.as_ref());
+                if !normal_eligible && !tsc_eligible {
+                    return Ok(());
+                }
+            }
+            let (mut registry, version) = self.load(host).await?;
+            let mut state_dirty = false;
             if let Some((id, completed, succeeded, ref turn_state)) = event {
                 self.index_waiting(&registry);
                 if !registry.request_wake(id, completed, succeeded, now, turn_state.as_ref()) {
                     return Ok(());
                 }
+                state_dirty = true;
             } else if !did_usage_phase
                 && registry.tasks.iter().any(|t| {
                     t.state.settings.scheduled
@@ -1711,26 +1893,69 @@ impl Monitor {
                         && !t.state.settings.group_ids.is_empty()
                 })
             {
-                // 整轮只读取一次目录，不在请求期间占用状态锁
-                let Some((revision, result)) = directory.take() else {
-                    drop(_guard);
-                    let result =
-                        tokio::time::timeout(Duration::from_secs(15), accounts::list(host))
-                            .await
-                            .unwrap_or_else(|_| Err("账号目录读取超时".into()));
-                    directory = Some((registry.control_revision, result));
-                    continue;
+                let has_group_error = registry.tasks.iter().any(|t| {
+                    t.state.settings.scheduled
+                        && !t.state.paused
+                        && !t.state.settings.group_ids.is_empty()
+                        && t.state.group_error.is_some()
+                });
+                let cached = if directory.is_none() {
+                    self.directory_cache
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .lookup(now, registry.control_revision, has_group_error)
+                } else {
+                    CachedDirectoryLookup::Miss
+                };
+                let (revision, result) = match (directory.take(), cached) {
+                    (Some(fetched), _) => fetched,
+                    (None, CachedDirectoryLookup::Hit(hit)) => (registry.control_revision, hit),
+                    (None, CachedDirectoryLookup::Miss) => {
+                        let control_revision = registry.control_revision;
+                        // 整轮只读取一次目录，不在请求期间占用状态锁
+                        drop(_guard);
+                        let fetched =
+                            tokio::time::timeout(Duration::from_secs(15), accounts::list(host))
+                                .await
+                                .unwrap_or_else(|_| Err("账号目录读取超时".into()))
+                                .map(Arc::new);
+                        let fetched_at = now_ms();
+                        {
+                            let mut cache = self
+                                .directory_cache
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            match &fetched {
+                                Ok(entries) => cache.record_success(
+                                    Arc::clone(entries),
+                                    fetched_at,
+                                    control_revision,
+                                ),
+                                Err(error) => cache.record_failure(
+                                    error.clone(),
+                                    fetched_at,
+                                    control_revision,
+                                ),
+                            }
+                        }
+                        directory = Some((control_revision, fetched));
+                        continue;
+                    }
                 };
                 if revision != registry.control_revision {
                     return Ok(());
                 }
-                registry.sync_groups(result.as_ref(), now);
+                let dir_ref = match &result {
+                    Ok(entries) => Ok(entries.as_ref()),
+                    Err(error) => Err(error),
+                };
+                state_dirty |= registry.sync_groups(dir_ref, now);
             }
             if event.is_none() {
+                self.last_tick_ms.store(now, Ordering::Relaxed);
                 self.index_waiting(&registry);
                 for task in &mut registry.tasks {
                     let state = &mut task.state;
-                    state.last_tick_ms = Some(now);
                     for (id, status) in &mut state.accounts {
                         if status.active.as_ref().is_some_and(|run| {
                             now.saturating_sub(run.started_ms) >= store::PENDING_PROTECTION_MS
@@ -1738,6 +1963,7 @@ impl Monitor {
                             status.active = None;
                             status.reset_confirmation();
                             status.last_status = "interrupted".into();
+                            state_dirty = true;
                         }
                         if status.confirm_due_ms.is_some_and(|due| {
                             due <= now
@@ -1748,7 +1974,7 @@ impl Monitor {
                                         now,
                                     ))
                         }) {
-                            status.reset_confirmation();
+                            state_dirty |= status.reset_confirmation();
                         }
                         // 延长等待期间出现新请求记录时，恢复常规间隔并允许本轮立即执行。
                         if status.quota_wait.is_some() {
@@ -1761,10 +1987,10 @@ impl Monitor {
                                 && status.active.is_none()
                                 && state.settings.release(now, status) == now
                             {
-                                status.check_quota(quota_samples.get(id), now);
+                                state_dirty |= status.check_quota(quota_samples.get(id), now);
                             }
                         } else if !state.settings.idle_backoff {
-                            status.reset_idle_backoff();
+                            state_dirty |= status.reset_idle_backoff();
                         } else if did_usage_phase
                             && state.settings.scheduled
                             && !state.paused
@@ -1785,6 +2011,7 @@ impl Monitor {
                                 == Some(true)
                         {
                             status.request_idle_wake(now, sample_idle_wake_delay_ms());
+                            state_dirty = true;
                         }
                     }
                 }
@@ -1883,12 +2110,11 @@ impl Monitor {
                 deferred.sort();
                 let quota_plan = registry.quota_plan(now);
                 if !quota_plan.is_empty() || !due_plan.is_empty() || !deferred.is_empty() {
-                    // 查询后会重新读取状态，先提交动态范围，避免取回离组账号的旧预约
-                    if registry
-                        .tasks
-                        .iter()
-                        .any(|task| !task.state.settings.group_ids.is_empty())
-                    {
+                    // 查询后会重新读取状态；仅当本轮已修改动态范围或清理过状态时才先提交，避免空闲写盘
+                    if state_dirty {
+                        for task in &mut registry.tasks {
+                            task.state.last_tick_ms = Some(now);
+                        }
                         self.persist(host, &registry, version).await?;
                     }
                     drop(_guard);
@@ -1957,15 +2183,34 @@ impl Monitor {
                     status.idle_deferred_since_ms = Some(usage_end);
                     status.idle_backoff_level = level + 1;
                     status.next_due_ms = now.saturating_add(delay);
+                    state_dirty = true;
                     continue;
                 }
                 selected = Some((index, id));
                 break;
             }
             let Some((index, id)) = selected else {
-                self.persist(host, &registry, version).await?;
+                let needs_heartbeat = event.is_none()
+                    && registry.tasks.iter().any(|task| {
+                        task.state
+                            .last_tick_ms
+                            .is_none_or(|ms| now.saturating_sub(ms) >= PERSIST_TICK_HEARTBEAT_MS)
+                    });
+                if state_dirty || needs_heartbeat {
+                    if event.is_none() {
+                        for task in &mut registry.tasks {
+                            task.state.last_tick_ms = Some(now);
+                        }
+                    }
+                    self.persist(host, &registry, version).await?;
+                }
                 return Ok(());
             };
+            if event.is_none() {
+                for task in &mut registry.tasks {
+                    task.state.last_tick_ms = Some(now);
+                }
+            }
             let task = &mut registry.tasks[index];
             let state = &mut task.state;
             let status = state.accounts.get_mut(&id).unwrap();
@@ -2361,6 +2606,88 @@ mod tests {
         assert_eq!(fresh["acct_warn"]["total_requests"], 1);
         assert_eq!(fresh["acct_warn"]["rotated_requests"], 0);
         assert_eq!(fresh["acct_warn"]["warning"], false);
+        assert!(
+            monitor
+                .observe_request_completed("acct_ok", later + 2000, true, b"")
+                .is_none()
+        );
+        let http_rot = br#"{"turnStateCheck":{"status":"rotated","transport":"http_sse","distinctSessions":1,"distinctTokens":2}}"#;
+        let woke = monitor
+            .observe_request_completed("acct_http", later + 3000, true, http_rot)
+            .expect("http_sse rotation triggers single-pass wake");
+        assert_eq!(woke.transport, "http_sse");
+        assert_eq!(woke.distinct_sessions, 1);
+        assert_eq!(woke.distinct_tokens, 2);
+    }
+
+    #[test]
+    fn directory_cache_reuses_fresh_entries_and_backs_off_failures() {
+        let mut cache = DirectoryCache::default();
+        let entries = Arc::new(BTreeMap::new());
+        assert!(matches!(
+            cache.lookup(10_000, 1, false),
+            CachedDirectoryLookup::Miss
+        ));
+
+        cache.record_success(Arc::clone(&entries), 10_000, 1);
+        assert!(matches!(
+            cache.lookup(10_000 + DIRECTORY_CACHE_TTL_MS - 1, 1, false),
+            CachedDirectoryLookup::Hit(Ok(_))
+        ));
+        // control_revision 变化或 TTL 到期或存在 group_error 时重新拉取
+        assert!(matches!(
+            cache.lookup(15_000, 2, false),
+            CachedDirectoryLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(15_000, 1, true),
+            CachedDirectoryLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(10_000 + DIRECTORY_CACHE_TTL_MS, 1, false),
+            CachedDirectoryLookup::Miss
+        ));
+
+        // 连续失败按 1m -> 2m -> 4m -> 5m 指数退避，退避期内命中缓存错误不打宿主
+        cache.record_failure("HTTP 408".into(), 100_000, 1);
+        assert!(matches!(
+            cache.lookup(100_000 + 30_000, 1, true),
+            CachedDirectoryLookup::Hit(Err(ref e)) if e == "HTTP 408"
+        ));
+        assert!(matches!(
+            cache.lookup(100_000 + DIRECTORY_FAILURE_BACKOFF_INITIAL_MS, 1, true),
+            CachedDirectoryLookup::Miss
+        ));
+        cache.record_failure("HTTP 408".into(), 200_000, 1);
+        assert_eq!(cache.next_retry_after_ms, 200_000 + 2 * MINUTE);
+        cache.record_failure("HTTP 408".into(), 400_000, 1);
+        assert_eq!(cache.next_retry_after_ms, 400_000 + 4 * MINUTE);
+        cache.record_failure("HTTP 408".into(), 700_000, 1);
+        assert_eq!(
+            cache.next_retry_after_ms,
+            700_000 + DIRECTORY_FAILURE_BACKOFF_MAX_MS
+        );
+
+        // 成功后清零退避
+        cache.record_success(entries, 1_000_000, 1);
+        assert_eq!(cache.consecutive_failures, 0);
+        assert_eq!(cache.next_retry_after_ms, 0);
+    }
+
+    #[test]
+    fn task_snapshot_merges_live_in_memory_tick_without_persisting() {
+        let task = Task {
+            id: "t1".into(),
+            name: "task".into(),
+            state: State {
+                last_tick_ms: Some(1_000),
+                ..State::default()
+            },
+        };
+        let snap = Monitor::task_snapshot(&task, 5_000, Some(4_500));
+        assert_eq!(snap["state"]["last_tick_ms"], 4_500);
+        let snap_older = Monitor::task_snapshot(&task, 5_000, Some(500));
+        assert_eq!(snap_older["state"]["last_tick_ms"], 1_000);
     }
     #[test]
     fn quiet_hours_cross_midnight_and_beijing_day_boundary() {

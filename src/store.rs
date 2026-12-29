@@ -71,19 +71,62 @@ const PENDING_RESULT_RESERVE: usize = 1024;
 // 覆盖最长210秒维护入口及取消回收窗口，供历史淘汰和后台预约共同使用。
 pub(crate) const PENDING_PROTECTION_MS: u64 = 240_000;
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_bytes(value: &impl Serialize) -> Result<usize, String> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|_| "状态编码失败")?;
+    Ok(counter.0)
+}
+
+#[derive(Serialize)]
+struct StatePutMeasure<'a, T: Serialize + ?Sized> {
+    namespace: &'static str,
+    key: &'a str,
+    value: &'a T,
+    expected_version: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct CallbackMeasure<'a, T: Serialize + ?Sized> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: u64,
+    parent_id: u64,
+    method: &'static str,
+    params: StatePutMeasure<'a, T>,
+}
+
 pub fn state_metadata_bytes(key: &str, value: &impl Serialize) -> Result<usize, String> {
-    let params = serde_json::to_value(StatePutRequest {
-        namespace: "quality".into(),
-        key: key.into(),
-        value: serde_json::to_value(value).map_err(|_| "状态编码失败")?,
-        // 使用最长ID和版本计算预算，不能依赖当前小整数序号。
-        expected_version: Some(u64::MAX),
-    })
-    .map_err(|_| "状态请求编码失败")?;
-    // 不能序列化Message估算：当前协议的params/result带serde(skip)，会漏掉全部业务值。
-    serde_json::to_vec(&json!({"type":"callback","id":u64::MAX,"parent_id":u64::MAX,"method":"host.state.put","params":params}))
-        .map(|bytes| bytes.len())
-        .map_err(|_| "状态请求编码失败".into())
+    // 直接流式计数完整最坏封装字节，避免构造中间 Value 与整块 Vec<u8> 分配
+    // 不能序列化 Message 估算：当前协议的 params/result 带 serde(skip)，会漏掉全部业务值
+    let envelope = CallbackMeasure {
+        kind: "callback",
+        id: u64::MAX,
+        parent_id: u64::MAX,
+        method: "host.state.put",
+        params: StatePutMeasure {
+            namespace: "quality",
+            key,
+            value,
+            // 使用最长ID和版本计算预算，不能依赖当前小整数序号
+            expected_version: Some(u64::MAX),
+        },
+    };
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, &envelope).map_err(|_| "状态请求编码失败")?;
+    Ok(counter.0)
 }
 
 pub async fn put(
@@ -112,13 +155,16 @@ pub async fn put(
         expected_version: version,
     };
     let params = serde_json::to_value(request).map_err(|_| "状态请求编码失败")?;
-    validate_frame(&Frame::control(Message::Callback {
+    let frame = Frame::control(Message::Callback {
         id: u64::MAX,
         parent_id: u64::MAX,
         method: "host.state.put".into(),
-        params: params.clone(),
-    }))
-    .map_err(|_| "状态内容超过SDK消息帧容量，未写入")?;
+        params,
+    });
+    validate_frame(&frame).map_err(|_| "状态内容超过SDK消息帧容量，未写入")?;
+    let Message::Callback { params, .. } = frame.message else {
+        unreachable!("control frame built as Callback")
+    };
     host.call("host.state.put", params, vec![])
         .await
         .map_err(|_| "状态写入未确认，请查询历史后再操作")?;
@@ -254,26 +300,50 @@ impl History {
     }
 
     fn compact(&mut self, now: u64, protected_id: &str) -> Result<(), String> {
-        loop {
-            let pending = self
-                .records
+        let digit_len = |mut n: u64| -> usize {
+            let mut len = 1;
+            while n >= 10 {
+                n /= 10;
+                len += 1;
+            }
+            len
+        };
+        let empty_base = state_metadata_bytes(
+            "history",
+            &History {
+                records: Vec::new(),
+                evicted: 0,
+            },
+        )? - 1;
+        let mut record_bytes = Vec::with_capacity(self.records.len());
+        let mut total_record_bytes = 0usize;
+        for rec in &self.records {
+            let len = json_encoded_bytes(rec)?;
+            total_record_bytes = total_record_bytes.saturating_add(len);
+            record_bytes.push(len);
+        }
+        let mut pending = self
+            .records
+            .iter()
+            .filter(|r| {
+                r.status == "running" && now.saturating_sub(r.started_at_ms) < PENDING_PROTECTION_MS
+            })
+            .count();
+        let finalizing = usize::from(
+            self.records
                 .iter()
-                .filter(|r| {
-                    r.status == "running"
-                        && now.saturating_sub(r.started_at_ms) < PENDING_PROTECTION_MS
-                })
-                .count();
-            // 初始凭证与完成结果都检查真实封装字节，为在途操作的容量失败终态预留空间。
-            let finalizing = usize::from(
-                self.records
-                    .iter()
-                    .any(|r| r.id == protected_id && r.status != "running"),
-            );
+                .any(|r| r.id == protected_id && r.status != "running"),
+        );
+        loop {
+            // 初始凭证与完成结果都检查真实封装字节，为在途操作的容量失败终态预留空间
             let budget = HISTORY_FRAME_BUDGET
                 .saturating_sub((pending + finalizing) * PENDING_RESULT_RESERVE);
-            if self.records.len() <= MAX_HISTORY_RECORDS
-                && state_metadata_bytes("history", self)? <= budget
-            {
+            let encoded_bytes = empty_base
+                + digit_len(self.evicted)
+                + total_record_bytes
+                + self.records.len().saturating_sub(1);
+            if self.records.len() <= MAX_HISTORY_RECORDS && encoded_bytes <= budget {
+                debug_assert_eq!(encoded_bytes, state_metadata_bytes("history", self)?);
                 return Ok(());
             }
             let index = self
@@ -285,7 +355,13 @@ impl History {
                             || now.saturating_sub(r.started_at_ms) >= PENDING_PROTECTION_MS)
                 })
                 .ok_or("历史容量不足，请等待在途测试结束；本次未发送上游")?;
-            self.records.remove(index);
+            let removed = self.records.remove(index);
+            if removed.status == "running"
+                && now.saturating_sub(removed.started_at_ms) < PENDING_PROTECTION_MS
+            {
+                pending = pending.saturating_sub(1);
+            }
+            total_record_bytes = total_record_bytes.saturating_sub(record_bytes.remove(index));
             self.evicted = self.evicted.saturating_add(1);
         }
     }
@@ -337,6 +413,27 @@ mod tests {
             state_metadata_bytes("history", &json!({"text":"中".repeat(1000)})).unwrap() > 3000
         );
         assert!(state_metadata_bytes("history", &json!({})).unwrap() > 150);
+        let sample = json!({"text":"中\\\n\"\0","count":42});
+        let legacy_params = serde_json::to_value(StatePutRequest {
+            namespace: "quality".into(),
+            key: "history".into(),
+            value: sample.clone(),
+            expected_version: Some(u64::MAX),
+        })
+        .unwrap();
+        let legacy_bytes = serde_json::to_vec(&json!({
+            "type": "callback",
+            "id": u64::MAX,
+            "parent_id": u64::MAX,
+            "method": "host.state.put",
+            "params": legacy_params,
+        }))
+        .unwrap()
+        .len();
+        assert_eq!(
+            state_metadata_bytes("history", &sample).unwrap(),
+            legacy_bytes
+        );
     }
     #[tokio::test]
     async fn protocol_seven_business_json_and_binary_payload_round_trip() {

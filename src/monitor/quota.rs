@@ -136,31 +136,40 @@ pub(super) async fn samples(host: &HostClient, ids: BTreeSet<String>) -> BTreeMa
 }
 
 impl AccountState {
-    pub(super) fn check_quota(&mut self, sample: Option<&Sample>, now: u64) {
+    pub(super) fn check_quota(&mut self, sample: Option<&Sample>, now: u64) -> bool {
         let Some(wait) = self.quota_wait.as_ref() else {
-            return;
+            return false;
         };
         let (since_ms, not_before_ms) = (wait.since_ms, wait.not_before_ms);
         if self.wake_pending || now < not_before_ms {
-            return;
+            return false;
         }
+        let mut changed = false;
         if let Some(sample) = sample.filter(|s| s.observed > since_ms && s.observed <= now) {
             if sample.available {
                 self.request_wake(now);
-                return;
+                return true;
             }
             if let Some(reset) = sample.reset.filter(|ms| *ms > since_ms) {
                 let reset_due = reset.saturating_add(QUOTA_RESET_BACKOFF_MS);
                 let next = reset_due.max(not_before_ms);
-                self.next_due_ms = next;
-                if let Some(wait) = &mut self.quota_wait {
+                if self.next_due_ms != next {
+                    self.next_due_ms = next;
+                    changed = true;
+                }
+                if let Some(wait) = &mut self.quota_wait
+                    && wait.not_before_ms != next
+                {
                     wait.not_before_ms = next;
+                    changed = true;
                 }
             }
         }
         if self.next_due_ms <= now {
             self.request_wake(now);
+            return true;
         }
+        changed
     }
 }
 
