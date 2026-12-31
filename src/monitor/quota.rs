@@ -335,4 +335,75 @@ mod tests {
         question_mode.tasks[0].state.settings.mode = crate::monitor::MonitorMode::Question;
         assert!(question_mode.quota_plan(after_grace).is_empty());
     }
+
+    #[test]
+    fn succeeded_traffic_clears_stale_multiday_quota_wait_after_min_backoff() {
+        let now = 10_000_000;
+        let far_reset = now + 5 * 24 * 60 * super::super::MINUTE;
+        let mut state = State {
+            settings: Settings {
+                scheduled: true,
+                interval_minutes: 15,
+                model: "m".into(),
+                account_ids: vec!["acct-1".into()],
+                quota_recheck: false,
+                ..Settings::default()
+            },
+            ..State::default()
+        };
+        let mut status = AccountState {
+            next_due_ms: now + 15 * super::super::MINUTE,
+            ..AccountState::default()
+        };
+        status.wait_for_quota(&quota_record(None, Some(far_reset)), now);
+        state.accounts.insert("acct-1".into(), status);
+        let mut registry = Registry {
+            tasks_version: 1,
+            tasks: vec![Task {
+                id: "t1".into(),
+                name: "task".into(),
+                state,
+            }],
+            control_revision: 0,
+        };
+
+        // 即使 quota_recheck=false，带 quota_wait 的探针账号也必须纳入事件索引以监听真实恢复请求
+        let monitor = super::super::Monitor::default();
+        monitor.index_waiting(&registry);
+        assert!(
+            monitor
+                .event_passes_filter("acct-1", now + 20 * super::super::MINUTE, None)
+                .0
+        );
+
+        // 15 分钟防抖退避期内，偶发成功事件不得提前解除 quota_wait
+        let too_early = now + 5 * super::super::MINUTE;
+        assert!(!registry.request_wake("acct-1", too_early, true, too_early, None));
+        assert!(
+            registry.tasks[0].state.accounts["acct-1"]
+                .quota_wait
+                .is_some()
+        );
+
+        // 失败请求不得解除 quota_wait
+        let later = now + 2 * 60 * super::super::MINUTE;
+        assert!(!registry.request_wake("acct-1", later, false, later, None));
+        assert!(
+            registry.tasks[0].state.accounts["acct-1"]
+                .quota_wait
+                .is_some()
+        );
+
+        // 过了 15 分钟防抖期后，真实成功请求证明额度已提前恢复：
+        // 自动清掉过期多日 quota_wait，并把 next_due_ms 拉回常规巡检间隔，同时不越权立即唤醒
+        assert!(registry.request_wake("acct-1", later, true, later, None));
+        let updated = &registry.tasks[0].state.accounts["acct-1"];
+        assert!(updated.quota_wait.is_none());
+        assert!(!updated.wake_pending);
+        assert_eq!(updated.next_due_ms, later + 15 * super::super::MINUTE);
+
+        // 清除后重新建立索引，账号重新进入 turn_state 监听集合且退出 wake_accounts
+        monitor.index_waiting(&registry);
+        assert!(!monitor.event_passes_filter("acct-1", later + 1000, None).0);
+    }
 }

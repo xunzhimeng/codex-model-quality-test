@@ -768,6 +768,26 @@ impl Registry {
                 && status.action != "disabled"
                 && state.settings.release(now, status) == now
             {
+                let recovered_early = state.settings.mode.is_probe()
+                    && status.quota_wait.as_ref().is_some_and(|w| {
+                        let min_resume = w
+                            .since_ms
+                            .saturating_add(quota::QUOTA_RECHECK_MIN_BACKOFF_MS);
+                        succeeded
+                            && completed >= min_resume
+                            && now >= min_resume
+                            && now < w.not_before_ms
+                    });
+                if recovered_early {
+                    status.quota_wait = None;
+                    if state.settings.quota_recheck {
+                        status.request_wake(now);
+                    } else {
+                        let interval = u64::from(state.settings.interval_minutes) * MINUTE;
+                        status.next_due_ms = status.next_due_ms.min(now.saturating_add(interval));
+                    }
+                    changed = true;
+                }
                 let tsc_wake = if state.settings.mode.is_probe() {
                     turn_state.filter(|signal| {
                         succeeded
@@ -1083,9 +1103,7 @@ impl Monitor {
                     continue;
                 }
                 if !a.wake_pending
-                    && ((s.settings.mode.is_probe()
-                        && s.settings.quota_recheck
-                        && a.quota_wait.is_some())
+                    && ((s.settings.mode.is_probe() && a.quota_wait.is_some())
                         || (s.settings.idle_backoff && a.idle_deferred_since_ms.is_some()))
                 {
                     ids.insert(id.clone());
